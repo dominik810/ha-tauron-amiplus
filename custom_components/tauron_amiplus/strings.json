@@ -6,7 +6,7 @@
       },
       "init": {
         "title": "Enter the connection parameters to the TAURON eLicznik.",
-        "description": "We will add sensors to get energy usage data from TAURON eLicznik.\n\n {error_info}",
+        "description": "Enter your eLicznik credentials.",
         "data": {
           "username": "Username used to login at eLicznik",
           "password": "Password used to login at eLicznik"
@@ -14,7 +14,7 @@
       },
       "select_meter": {
         "title": "Energy meter",
-        "description": "Choose an energy meter you want to configure\n\n {error_info}",
+        "description": "Select the meter.",
         "data": {
           "energy_meter_id": "Available energy meters"
         }
@@ -41,7 +41,12 @@
     "error": {
       "server_no_connection": "Cannot connect to TAURON eLicznik server: {error_info}",
       "invalid_meter_id": "Invalid energy meter ID",
-      "missing_configurable_start_date": "Missing start date for configurable sensors"
+      "missing_configurable_start_date": "Missing start date for configurable sensors",
+      "invalid_auth": "Invalid credentials"
+    },
+    "abort": {
+      "wrong_account": "This meter is missing from the account",
+      "already_configured": "Meter already configured"
     }
   },
   "options": {
@@ -64,29 +69,67 @@
       "missing_configurable_start_date": "Missing start date for configurable sensors"
     }
   },
-  "services": {
-    "download_statistics": {
-      "name": "Download statistics",
-      "description": "Downloads statistics for a given meter. Overrides all already downloaded data.",
-      "fields": {
-        "device_id": {
-          "name": "Target device",
-          "description": "The device to download statistics for."
-        },
-        "start_date": {
-          "name": "Start date",
-          "description": "Start date of statistics to download."
-        }
-      }
-    },
-    "clear_cache": {
-      "name": "Clear cache",
-      "description": "Clear cache for a given meter.",
-      "fields": {
-        "device_id": {
-          "name": "Target device",
-          "description": "The device which cache should be cleared."
-        }
+  "entity": {
+    "sensor": {
+      "tariff": {
+        "name": "Meter tariff"
+      },
+      "profile_date": {
+        "name": "Daily profile date"
+      },
+      "reported_hours": {
+        "name": "Published consumption hours"
+      },
+      "consumption_reading": {
+        "name": "Current consumption reading"
+      },
+      "consumption_daily": {
+        "name": "Daily energy consumption"
+      },
+      "consumption_monthly": {
+        "name": "Monthly energy consumption"
+      },
+      "consumption_yearly": {
+        "name": "Yearly energy consumption"
+      },
+      "consumption_last_12_months": {
+        "name": "Last 12 months energy consumption"
+      },
+      "generation_reading": {
+        "name": "Current generation reading"
+      },
+      "generation_daily": {
+        "name": "Daily energy generation"
+      },
+      "generation_monthly": {
+        "name": "Monthly energy generation"
+      },
+      "generation_yearly": {
+        "name": "Yearly energy generation"
+      },
+      "generation_last_12_months": {
+        "name": "Last 12 months energy generation"
+      },
+      "balanced_daily": {
+        "name": "Daily balance"
+      },
+      "balanced_monthly": {
+        "name": "Monthly balance"
+      },
+      "balanced_yearly": {
+        "name": "Yearly balance"
+      },
+      "balanced_last_12_months": {
+        "name": "Last 12 months balance"
+      },
+      "consumption_configurable": {
+        "name": "Configurable energy consumption"
+      },
+      "generation_configurable": {
+        "name": "Configurable energy generation"
+      },
+      "balanced_configurable": {
+        "name": "Configurable balance"
       }
     }
   }

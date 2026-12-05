@@ -6,7 +6,7 @@
       },
       "init": {
         "title": "Wprowadź parametry połączenia do TAURON eLicznik.",
-        "description": "{error_info}",
+        "description": "Wprowadź dane konta eLicznik.",
         "data": {
           "username": "Nazwa użytkownika używana do logowania w eLiczniku",
           "password": "Hasło używane do logowania w eLiczniku"
@@ -14,7 +14,7 @@
       },
       "select_meter": {
         "title": "Punkt poboru",
-        "description": "Wybierz punkt poboru, który chcesz skonfigurować\n\n {error_info}",
+        "description": "Wybierz licznik.",
         "data": {
           "energy_meter_id": "Dostępne punkty poboru"
         }
@@ -41,7 +41,12 @@
     "error": {
       "server_no_connection": "Nie można połączyć się z serwerem TAURON eLicznik: {error_info}",
       "invalid_meter_id": "Nieprawidłowe ID punktu poboru",
-      "missing_configurable_start_date": "Nie skonfigurowano początku okresu dla sensorów konfigurowalnych"
+      "missing_configurable_start_date": "Nie skonfigurowano początku okresu dla sensorów konfigurowalnych",
+      "invalid_auth": "Niepoprawne dane logowania"
+    },
+    "abort": {
+      "wrong_account": "Konto nie zawiera tego licznika",
+      "already_configured": "Licznik jest już skonfigurowany"
     }
   },
   "options": {
@@ -63,29 +68,67 @@
       "missing_configurable_start_date": "Nie skonfigurowano początku okresu dla sensorów konfigurowalnych"
     }
   },
-  "services": {
-    "download_statistics": {
-      "name": "Pobierz statystyki",
-      "description": "Pobiera dane historyczne dla wybranego urządzenia nadpisując wszystkie dotychczas pobrane wartości.",
-      "fields": {
-        "device_id": {
-          "name": "Docelowe urządzenie",
-          "description": "Urządzenie, dla którego będą pobrane statystyki."
-        },
-        "start_date": {
-          "name": "Data początkowa.",
-          "description": "Data, od której będą pobrane statystyki."
-        }
-      }
-    },
-    "clear_cache": {
-      "name": "Wyczyść cache",
-      "description": "Czyści cache dla wybranego urządzenia.",
-      "fields": {
-        "device_id": {
-          "name": "Docelowe urządzenie",
-          "description": "Urządzenie, dla którego zostanie wyczyszczone cache."
-        }
+  "entity": {
+    "sensor": {
+      "tariff": {
+        "name": "Taryfa licznika"
+      },
+      "profile_date": {
+        "name": "Data profilu dobowego"
+      },
+      "reported_hours": {
+        "name": "Opublikowane godziny poboru"
+      },
+      "consumption_reading": {
+        "name": "Stan licznika poboru"
+      },
+      "generation_reading": {
+        "name": "Stan licznika oddania"
+      },
+      "consumption_daily": {
+        "name": "Pobór dobowy"
+      },
+      "consumption_monthly": {
+        "name": "Pobór miesięczny"
+      },
+      "consumption_yearly": {
+        "name": "Pobór roczny"
+      },
+      "consumption_last_12_months": {
+        "name": "Pobór za ostatnie 12 miesięcy"
+      },
+      "consumption_configurable": {
+        "name": "Pobór od wybranej daty"
+      },
+      "generation_daily": {
+        "name": "Oddanie dobowe"
+      },
+      "generation_monthly": {
+        "name": "Oddanie miesięczne"
+      },
+      "generation_yearly": {
+        "name": "Oddanie roczne"
+      },
+      "generation_last_12_months": {
+        "name": "Oddanie za ostatnie 12 miesięcy"
+      },
+      "generation_configurable": {
+        "name": "Oddanie od wybranej daty"
+      },
+      "balanced_daily": {
+        "name": "Bilans dobowy"
+      },
+      "balanced_monthly": {
+        "name": "Bilans miesięczny"
+      },
+      "balanced_yearly": {
+        "name": "Bilans roczny"
+      },
+      "balanced_last_12_months": {
+        "name": "Bilans za ostatnie 12 miesięcy"
+      },
+      "balanced_configurable": {
+        "name": "Bilans od wybranej daty"
       }
     }
   }

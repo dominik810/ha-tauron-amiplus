@@ -1,12 +1,16 @@
 {
-  "domain": "tauron_amiplus",
-  "name": "Tauron AMIplus",
-  "codeowners": ["@PiotrMachowski"],
+  "codeowners": [
+    "@dominik810"
+  ],
   "config_flow": true,
-  "dependencies": ["recorder"],
-  "documentation": "https://github.com/PiotrMachowski/Home-Assistant-custom-components-Tauron-AMIplus",
+  "dependencies": [
+    "recorder"
+  ],
+  "documentation": "https://github.com/dominik810/ha-tauron-amiplus",
+  "domain": "tauron_amiplus",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/PiotrMachowski/Home-Assistant-custom-components-Tauron-AMIplus/issues",
-  "requirements": ["requests"],
-  "version": "v0.0.0"
+  "issue_tracker": "https://github.com/dominik810/ha-tauron-amiplus/issues",
+  "name": "Tauron AMIplus",
+  "requirements": [],
+  "version": "3.0.0"
 }

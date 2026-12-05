@@ -1,66 +1,183 @@
-"""Update coordinator for TAURON sensors."""
-import datetime
+"""Serialize portal access and keep recorder jobs outside config-entry setup."""
+
+import asyncio
 import logging
+from datetime import date, datetime
 
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from aiohttp import ClientError
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .connector import TauronAmiplusConnector, TauronAmiplusRawData
-from .const import (DEFAULT_UPDATE_INTERVAL, DOMAIN)
-from .statistics import TauronAmiplusStatisticsUpdater
+from .balances import enrich, fill_archive
+from .client import Portal, PortalError
+from .const import (
+    CONF_METER_ID,
+    CONF_METER_NAME,
+    CONF_SHOW_12_MONTHS,
+    CONF_SHOW_BALANCED,
+    CONF_SHOW_BALANCED_YEAR,
+    CONF_SHOW_CONFIGURABLE,
+    CONF_SHOW_CONFIGURABLE_DATE,
+    CONF_SHOW_GENERATION,
+    CONF_STORE_STATISTICS,
+    DEFAULT_UPDATE_INTERVAL,
+    DOMAIN,
+)
+from .model import WARSAW
+from .profiles import Reports, snapshot
+from .statistics import import_hours
 
 _LOGGER = logging.getLogger(__name__)
 
 
-class TauronAmiplusUpdateCoordinator(DataUpdateCoordinator[TauronAmiplusRawData]):
+class Coordinator(DataUpdateCoordinator):
+    def __init__(self, hass, entry):
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=DOMAIN,
+            config_entry=entry,
+            update_interval=DEFAULT_UPDATE_INTERVAL,
+            always_update=False,
+        )
+        self.entry = entry
+        self.portal = Portal(hass, entry.data["username"], entry.data["password"])
+        self.lock = asyncio.Lock()
+        self.store = Store(hass, 1, f"{DOMAIN}.progress.{entry.entry_id}")
+        self.progress = None
+        self.import_task = self.first_task = None
+        self.active = set()
+        self.closed = False
+        self.import_status = {}
+        self.report_errors = []
+        self.failures = 0
+        self.data = {}
 
-    def __init__(
-            self,
-            hass: HomeAssistant,
-            config_entry_id: str,
-            username: str,
-            password: str,
-            meter_id: str,
-            meter_name: str,
-            show_generation: bool = False,
-            show_12_months: bool = False,
-            show_balanced: bool = False,
-            show_balanced_year: bool = False,
-            show_configurable: bool = False,
-            show_configurable_date: datetime.date | None = None,
-            store_statistics: bool = False,
-    ):
-        super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=DEFAULT_UPDATE_INTERVAL,
-                         update_method=self.update_method)
-        self.connector = TauronAmiplusConnector(username, password, meter_id, hass, config_entry_id, show_generation, show_12_months,
-                                                show_balanced, show_balanced_year, show_configurable,
-                                                show_configurable_date)
-        self.meter_id = meter_id
-        self.meter_name = meter_name
-        self.show_generation = show_generation
-        self.show_12_months = show_12_months
-        self.show_balanced = show_balanced
-        self.show_configurable = show_configurable
-        self.show_configurable_date = show_configurable_date
-        self.store_statistics = store_statistics
+    async def _async_update_data(self):
+        if self.closed:
+            raise asyncio.CancelledError
+        task = asyncio.current_task()
+        self.active.add(task)
+        try:
+            return await self._fetch()
+        finally:
+            self.active.discard(task)
 
-    async def update_method(self) -> TauronAmiplusRawData:
-        self.log("Starting data update")
-        data = await self._update()
-        self.log("Downloaded all data")
-        if data is not None and self.store_statistics:
-            self.log("Starting statistics update")
-            await self.generate_statistics(data)
-            self.log("Updated all statistics")
+    async def _fetch(self):
+        opts = self.entry.options
+        need_feed = any(
+            opts.get(key)
+            for key in (
+                CONF_SHOW_GENERATION,
+                CONF_SHOW_BALANCED,
+                CONF_SHOW_BALANCED_YEAR,
+            )
+        )
+        directions = ("consumption", "generation") if need_feed else ("consumption",)
+        start = (
+            opts.get(CONF_SHOW_CONFIGURABLE_DATE)
+            if opts.get(CONF_SHOW_CONFIGURABLE)
+            else None
+        )
+        try:
+            async with self.lock:
+                today = datetime.now(WARSAW).date()
+                if self.progress is None:
+                    self.progress = await self.store.async_load() or {}
+                async with asyncio.timeout(60):
+                    await self.portal.select(self.entry.data[CONF_METER_ID])
+                reports = Reports(self.portal)
+                reports.deadline = asyncio.get_running_loop().time() + 90
+                data = await snapshot(
+                    reports,
+                    today,
+                    directions,
+                    opts.get(CONF_SHOW_12_MONTHS),
+                    date.fromisoformat(start) if start else None,
+                )
+                self.report_errors = sorted(
+                    {f"{kind}/{dr}" for kind, _, dr in reports.errors}
+                )
+                if not any(k.startswith("consumption_") for k in data):
+                    raise PortalError("Brak danych o poborze")
+                reports.balance_ranges = {
+                    key: val
+                    for key, val in reports.balance_ranges.items()
+                    if opts.get(
+                        CONF_SHOW_BALANCED_YEAR
+                        if key == "balanced_yearly"
+                        else CONF_SHOW_BALANCED
+                    )
+                }
+                data = enrich(data, reports, self.progress)
+                reports.deadline = None
+        except (ClientError, TimeoutError, ValueError, PortalError) as err:
+            message = str(err) if isinstance(err, PortalError) else type(err).__name__
+            self.failures = min(self.failures + 1, 5)
+            raise UpdateFailed(
+                message, retry_after=min(900 * 2 ** (self.failures - 1), 14400)
+            ) from None
+        self.failures = 0
+        if (opts.get(CONF_STORE_STATISTICS) or reports.balance_ranges) and (
+            self.import_task is None or self.import_task.done()
+        ):
+            self.import_task = self.entry.async_create_background_task(
+                self.hass,
+                self._import(reports, today, data),
+                "tauron-hourly-statistics",
+            )
         return data
 
-    async def generate_statistics(self, data):
-        statistics_updater = TauronAmiplusStatisticsUpdater(self.hass, self.connector, self.meter_id, self.meter_name,
-                                                            self.show_generation, self.show_balanced)
-        await statistics_updater.update_all(data)
+    async def _save(self):
+        await self.store.async_save(self.progress)
 
-    async def _update(self) -> TauronAmiplusRawData:
-        return await self.connector.get_raw_data()
+    async def _import(self, reports, today, original):
+        opts = self.entry.options
+        meter = self.entry.data[CONF_METER_ID]
+        try:
+            async with self.lock:
+                self.portal.can_renew = True
+                if opts.get(CONF_STORE_STATISTICS):
+                    self.import_status = await import_hours(
+                        self.hass,
+                        reports,
+                        meter,
+                        self.entry.data.get(CONF_METER_NAME) or meter,
+                        today,
+                        opts.get(CONF_SHOW_GENERATION),
+                        opts.get(CONF_SHOW_BALANCED),
+                        self.progress,
+                        self._save,
+                    )
+                if reports.balance_ranges:
+                    await fill_archive(self.hass, meter, reports, self.progress, today)
+                    await self._save()
+                    updated = enrich(original, reports, self.progress)
+                    if (
+                        self.data is original
+                        and original != updated
+                        and self.last_update_success
+                    ):
+                        self.async_set_updated_data(updated)
+        except ConfigEntryAuthFailed:
+            self.import_status = {"error": "invalid_auth"}
+            self.entry.async_start_reauth_if_available(self.hass)
+        except (ClientError, PortalError, TimeoutError, ValueError) as err:
+            self.import_status = {"error": type(err).__name__}
+            _LOGGER.warning("Nie udało się uzupełnić historii (%s)", type(err).__name__)
+        except Exception:
+            self.import_status = {"error": "recorder_error"}
+            _LOGGER.exception("Błąd uzupełniania historii Tauron")
 
-    def log(self, msg):
-        _LOGGER.debug(f"[{self.meter_id}]: {msg}")
+    async def close(self):
+        self.closed = True
+        tasks = {
+            t
+            for t in (*self.active, self.first_task, self.import_task)
+            if t and not t.done()
+        }
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.portal.close()

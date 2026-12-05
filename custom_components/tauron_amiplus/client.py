@@ -1,0 +1,264 @@
+"""A cookie jar per config entry. Only the selected meter may provide data."""
+
+import json
+import re
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+
+from aiohttp import ClientTimeout
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
+
+from .const import (
+    CONST_URL_ENERGY,
+    CONST_URL_ENERGY_BUSINESS,
+    CONST_URL_LOGIN,
+    CONST_URL_READINGS,
+    CONST_URL_SELECT_METER,
+    CONST_URL_SERVICE,
+)
+
+
+class PortalError(Exception):
+    """A temporary portal or protocol error. Messages contain no account data."""
+
+
+class SessionExpired(PortalError):
+    """Login is required before using this account."""
+
+
+class ReportUnavailable(PortalError):
+    """The selected meter is valid but an individual report failed."""
+
+
+class PortalPage(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.action = None
+        self.meters = {}
+        self.option = None
+        self.selected_meter = None
+        self.messages = []
+        self.ignore_text = False
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.ignore_text = True
+        attrs = dict(attrs)
+        if tag == "form" and attrs.get("id") == "kc-form-login":
+            self.action = attrs.get("action")
+        if tag == "option":
+            self.option = None
+            try:
+                kind = json.loads(attrs.get("data-data") or "{}")["type"]
+            except (ValueError, KeyError, TypeError):
+                return
+            if meter := attrs.get("value"):
+                self.meters[meter] = {
+                    "meter_type": kind,
+                    "meter_name": "",
+                    "meter_id": meter,
+                }
+                self.option = self.meters[meter]
+                if "selected" in attrs:
+                    self.selected_meter = meter
+
+    def handle_data(self, data):
+        if not self.ignore_text:
+            self.messages.append(data)
+        if self.option is not None:
+            self.option["meter_name"] += data
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.ignore_text = False
+        if tag == "option" and self.option is not None:
+            self.option["meter_name"] = " ".join(self.option["meter_name"].split())
+            self.option = None
+
+
+class Portal:
+    def __init__(self, hass, username, password):
+        self.session = async_create_clientsession(
+            hass, auto_cleanup=False, timeout=ClientTimeout(total=15)
+        )
+        self.username = username
+        self.password = password
+        self.chart_url = CONST_URL_ENERGY
+        self.tariff = None
+        self.confirmed = False
+        self.meter = None
+        self.can_renew = False
+
+    async def close(self):
+        self.session.detach()
+
+    async def request(self, method, url, **kwargs):
+        async with self.session.request(method, url, **kwargs) as response:
+            if response.status == 401:
+                raise SessionExpired("Sesja eLicznika wygasła")
+            if response.status >= 400:
+                raise PortalError(f"HTTP {response.status}")
+            body = await response.text()
+            if "Przekroczono maksymalną liczbę logowań" in body:
+                raise PortalError("Portal ograniczył liczbę logowań")
+            return (
+                body,
+                str(response.url),
+                response.headers.get("Location"),
+                response.status,
+            )
+
+    async def meters(self):
+        if len(self.session.cookie_jar):
+            try:
+                html, _, _, _ = await self.request("GET", CONST_URL_SERVICE)
+                if meters := PortalPage(html).meters:
+                    return meters
+            except SessionExpired:
+                pass
+            self.session.cookie_jar.clear()
+        html, final, _, _ = await self.request(
+            "GET", CONST_URL_LOGIN, params={"service": CONST_URL_SERVICE}
+        )
+        page = PortalPage(html)
+        if page.action:
+            action = urljoin(final, page.action)
+            parts = urlsplit(action)
+            domain = parts.hostname or ""
+            if parts.scheme != "https" or not any(
+                domain == host or domain.endswith("." + host)
+                for host in ("tauron.pl", "tauron-dystrybucja.pl")
+            ):
+                raise PortalError("Nieznany adres formularza logowania")
+            html, final, redirect, status = await self.request(
+                "POST",
+                action,
+                data={
+                    "username": self.username,
+                    "password": self.password,
+                    "credentialId": "",
+                },
+                allow_redirects=False,
+            )
+            if redirect:
+                if status not in (301, 302, 303):
+                    raise PortalError("Nieoczekiwane przekierowanie logowania")
+                html, _, _, _ = await self.request("GET", urljoin(final, redirect))
+            page = PortalPage(html)
+            if page.action:
+                message = " ".join(" ".join(page.messages).casefold().split())
+                if any(
+                    fragment in message
+                    for fragment in (
+                        "invalid username or password",
+                        "invalid username or email",
+                        "nieprawidłowa nazwa użytkownika lub hasło",
+                        "nieprawidłowy login lub hasło",
+                        "błędny login lub hasło",
+                        "niepoprawny login lub hasło",
+                    )
+                ):
+                    raise ConfigEntryAuthFailed("Sprawdź dane logowania do eLicznika")
+                raise PortalError("Portal ponownie wyświetlił formularz logowania")
+        if not page.meters:
+            raise PortalError("Portal nie zwrócił listy liczników")
+        return page.meters
+
+    async def select(self, meter):
+        self.meter = meter
+        self.can_renew = True
+        try:
+            await self._select(meter)
+        except SessionExpired:
+            await self._renew()
+
+    async def _renew(self):
+        if not self.can_renew:
+            raise SessionExpired("Nie udało się odnowić sesji eLicznika")
+        self.can_renew = False
+        self.session.cookie_jar.clear()
+        await self._select(self.meter)
+
+    async def _select(self, meter):
+        self.confirmed = False
+        meters = await self.meters()
+        if meter not in meters:
+            raise PortalError("Brak skonfigurowanego licznika na koncie")
+        html, _, _, _ = await self.request(
+            "POST", CONST_URL_SELECT_METER, data={"site[client]": meter}
+        )
+        page = PortalPage(html)
+        if page.action:
+            raise SessionExpired("Sesja eLicznika wygasła")
+        if (
+            len(meters) > 1 or page.selected_meter is not None
+        ) and page.selected_meter != meter:
+            raise PortalError("Portal wskazał inny licznik")
+        match = re.search(r"""(?<!_)Tariff\s*:\s*['"]([^'"]+)""", html)
+        self.tariff = match[1] if match else None
+        self.confirmed = True
+        self.chart_url = (
+            CONST_URL_ENERGY_BUSINESS
+            if meters[meter]["meter_type"] == "WO"
+            else CONST_URL_ENERGY
+        )
+
+    async def data(self, url, payload):
+        if not self.confirmed:
+            raise PortalError("Brak potwierdzenia wybranego licznika")
+        try:
+            return await self._data(url, payload)
+        except SessionExpired:
+            await self._renew()
+            return await self._data(url, payload)
+
+    async def _data(self, url, payload):
+        try:
+            body, final, _, _ = await self.request("POST", url, data=payload)
+        except SessionExpired:
+            raise
+        except PortalError as err:
+            if str(err) in {"HTTP 429", "Portal ograniczył liczbę logowań"}:
+                raise
+            raise ReportUnavailable(str(err)) from None
+        if urlsplit(final).hostname == urlsplit(CONST_URL_LOGIN).hostname or (
+            body.lstrip().startswith("<") and PortalPage(body).action
+        ):
+            raise SessionExpired("Sesja eLicznika wygasła")
+        try:
+            result = json.loads(body)
+        except ValueError:
+            raise ReportUnavailable("Niepoprawna odpowiedź eLicznika") from None
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise ReportUnavailable("Portal odrzucił zapytanie o dane")
+        return result.get("data")
+
+    async def readings(self, start, end, direction):
+        return await self.data(
+            CONST_URL_READINGS,
+            {
+                "from": start.strftime("%d.%m.%Y"),
+                "to": end.strftime("%d.%m.%Y"),
+                "type": "energia-pobrana"
+                if direction == "consumption"
+                else "energia-oddana",
+            },
+        )
+
+    async def profile(self, kind, start, end, direction):
+        draw = direction == "consumption"
+        data = await self.data(
+            self.chart_url,
+            {
+                "from": start.strftime("%d.%m.%Y"),
+                "to": end.strftime("%d.%m.%Y"),
+                "profile": kind,
+                "type": "consum" if draw else "oze",
+                "energy": 1 if draw else 2,
+            },
+        )
+        if data is not None and not isinstance(data, dict):
+            raise ReportUnavailable("Niepoprawny format profilu energii")
+        return data or {}

@@ -1,8 +1,4 @@
 {
-  "name": "Tauron AMIplus",
-  "render_readme": true,
-  "zip_release": true,
-  "filename": "tauron_amiplus.zip",
-  "country": "PL",
-  "homeassistant": "2022.12.0"
+  "name": "Tauron AMIplus PL",
+  "homeassistant": "2025.12.0"
 }

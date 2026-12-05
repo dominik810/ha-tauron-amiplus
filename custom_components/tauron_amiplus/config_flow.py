@@ -1,15 +1,16 @@
 """Config flow to configure TAURON component."""
 
-import logging
 import re
 
 import voluptuous as vol
+from aiohttp import ClientError
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.selector import selector
 
-from .connector import TauronAmiplusConnector
+from .client import Portal, PortalError
 from .const import (
     CONF_METER_ID,
     CONF_METER_NAME,
@@ -23,8 +24,6 @@ from .const import (
     CONF_TARIFF,
     DOMAIN,
 )
-
-_LOGGER = logging.getLogger(__name__)
 
 
 class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
@@ -64,21 +63,37 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             if len(errors) == 0:
                 try:
                     self._meters = []
-                    calculated = await TauronAmiplusConnector.get_available_meters(
-                        user_input[CONF_USERNAME], user_input[CONF_PASSWORD], self.hass
+                    portal = Portal(
+                        self.hass, user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
                     )
-                    if calculated is not None:
-                        self._username = user_input[CONF_USERNAME]
-                        self._password = user_input[CONF_PASSWORD]
-                        self._meters = calculated
-                    if len(self._meters) > 0:
-                        return await self.async_step_select_meter()
-                    errors = {CONF_PASSWORD: "server_no_connection"}
-                    description_placeholders = {"error_info": str(calculated)}
-                except Exception as e:
-                    errors = {CONF_PASSWORD: "server_no_connection"}
-                    description_placeholders = {"error_info": str(e)}
-                    _LOGGER.error(str(e))
+                    try:
+                        meters = await portal.meters()
+                    finally:
+                        await portal.close()
+                    if self.source == config_entries.SOURCE_REAUTH:
+                        entry = self._get_reauth_entry()
+                        if entry.data[CONF_METER_ID] not in meters:
+                            return self.async_abort(reason="wrong_account")
+                        return self.async_update_reload_and_abort(
+                            entry,
+                            data_updates={
+                                CONF_USERNAME: user_input[CONF_USERNAME],
+                                CONF_PASSWORD: user_input[CONF_PASSWORD],
+                            },
+                        )
+                    self._username = user_input[CONF_USERNAME]
+                    self._password = user_input[CONF_PASSWORD]
+                    self._meters = list(meters.values())
+                    return await self.async_step_select_meter()
+                except ConfigEntryAuthFailed:
+                    errors = {CONF_PASSWORD: "invalid_auth"}
+                except (PortalError, ClientError, TimeoutError) as err:
+                    errors = {"base": "server_no_connection"}
+                    description_placeholders = {
+                        "error_info": str(err)
+                        if isinstance(err, PortalError)
+                        else type(err).__name__
+                    }
 
             return self.async_show_form(
                 step_id="init",
@@ -103,23 +118,15 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 errors[CONF_METER_ID] = "invalid_meter_id"
 
             if len(errors) == 0:
-                try:
-                    tariff = await TauronAmiplusConnector.calculate_tariff(
-                        self._username,
-                        self._password,
-                        user_input[CONF_METER_ID],
-                        self.hass,
-                    )
-                    if tariff is not None:
-                        self._meter_id = user_input[CONF_METER_ID]
-                        self._tariff = tariff
-                        return await self.async_step_config_options()
-                    errors = {CONF_METER_ID: "server_no_connection"}
-                    description_placeholders = {"error_info": str(tariff)}
-                except Exception as e:
-                    errors = {CONF_PASSWORD: "server_no_connection"}
-                    description_placeholders = {"error_info": str(e)}
-                    _LOGGER.error(str(e))
+                self._meter_id = user_input[CONF_METER_ID]
+                if not any(m["meter_id"] == self._meter_id for m in self._meters):
+                    errors[CONF_METER_ID] = "invalid_meter_id"
+                else:
+                    self._async_abort_entries_match({CONF_METER_ID: self._meter_id})
+                    await self.async_set_unique_id(self._meter_id)
+                    self._abort_if_unique_id_configured()
+                    self._tariff = "unknown"
+                    return await self.async_step_config_options()
 
             return self.async_show_form(
                 step_id="select_meter",
@@ -143,10 +150,9 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             filter(lambda m: m["meter_id"] == self._meter_id, self._meters)
         )
         if user_input is not None:
-            if (
-                user_input.get(CONF_SHOW_CONFIGURABLE, False) is True
-                and user_input.get(CONF_SHOW_CONFIGURABLE_DATE, None) is None
-            ):
+            if user_input.get(
+                CONF_SHOW_CONFIGURABLE, False
+            ) is True and not user_input.get(CONF_SHOW_CONFIGURABLE_DATE):
                 errors[CONF_SHOW_CONFIGURABLE_DATE] = "missing_configurable_start_date"
 
             if len(errors) == 0 and len(selected_meter_name) == 1:
@@ -193,6 +199,7 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="config_options",
+            last_step=True,
             data_schema=self.get_schema_config_options(),
             errors=errors,
             description_placeholders=description_placeholders,
@@ -207,9 +214,7 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(
                     CONF_USERNAME, default=user_input.get(CONF_USERNAME, vol.UNDEFINED)
                 ): str,
-                vol.Required(
-                    CONF_PASSWORD, default=user_input.get(CONF_PASSWORD, vol.UNDEFINED)
-                ): str,
+                vol.Required(CONF_PASSWORD): selector({"text": {"type": "password"}}),
             }
         )
         return data_schema
@@ -217,15 +222,10 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     def get_schema_select_meter(self, user_input=None):
         if user_input is None:
             user_input = {}
-        meter_options = list(
-            map(
-                lambda m: {
-                    "label": f"({m['meter_type']}) {m['meter_name']}",
-                    "value": m["meter_id"],
-                },
-                self._meters,
-            )
-        )
+        meter_options = [
+            {"label": f"({m['meter_type']}) {m['meter_name']}", "value": m["meter_id"]}
+            for m in self._meters
+        ]
         data_schema = vol.Schema(
             {
                 vol.Required(
@@ -249,23 +249,23 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 ): str,
                 vol.Required(
                     CONF_SHOW_GENERATION,
-                    default=user_input.get(CONF_SHOW_GENERATION, vol.UNDEFINED),
+                    default=user_input.get(CONF_SHOW_GENERATION, False),
                 ): bool,
                 vol.Required(
                     CONF_SHOW_12_MONTHS,
-                    default=user_input.get(CONF_SHOW_12_MONTHS, vol.UNDEFINED),
+                    default=user_input.get(CONF_SHOW_12_MONTHS, False),
                 ): bool,
                 vol.Required(
                     CONF_SHOW_BALANCED,
-                    default=user_input.get(CONF_SHOW_BALANCED, vol.UNDEFINED),
+                    default=user_input.get(CONF_SHOW_BALANCED, False),
                 ): bool,
                 vol.Required(
                     CONF_SHOW_BALANCED_YEAR,
-                    default=user_input.get(CONF_SHOW_BALANCED_YEAR, vol.UNDEFINED),
+                    default=user_input.get(CONF_SHOW_BALANCED_YEAR, False),
                 ): bool,
                 vol.Required(
                     CONF_SHOW_CONFIGURABLE,
-                    default=user_input.get(CONF_SHOW_CONFIGURABLE, vol.UNDEFINED),
+                    default=user_input.get(CONF_SHOW_CONFIGURABLE, False),
                 ): bool,
                 vol.Optional(
                     CONF_SHOW_CONFIGURABLE_DATE,
@@ -283,45 +283,40 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         """Perform reauth upon an authentication error or missing cloud credentials."""
         return await self.async_step_reauth_confirm()
 
-    async def async_step_reauth_confirm(self, user_input = None):
+    async def async_step_reauth_confirm(self, user_input=None):
         """Dialog that informs the user that reauth is required."""
         if user_input is not None:
             return await self.async_step_init()
         return self.async_show_form(step_id="reauth_confirm")
 
-
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
-        return TauronAmiplusOptionsFlowHandler(config_entry)
+        return TauronAmiplusOptionsFlowHandler()
 
 
 class TauronAmiplusOptionsFlowHandler(config_entries.OptionsFlow):
     """Tauron Amiplus config flow options handler."""
 
-    def __init__(self, config_entry):
-        """Initialize HACS options flow."""
-        self.options = {}
-
     async def async_step_init(self, user_input=None):  # pylint: disable=unused-argument
         """Manage the options."""
-        self.options = dict(self.config_entry.options)
+        self._form_options = dict(self.config_entry.options)
         return await self.async_step_user()
 
     async def async_step_user(self, user_input=None):
         """Handle a flow initialized by the user."""
         errors = {}
         if user_input is not None:
-            if (
-                user_input.get(CONF_SHOW_CONFIGURABLE, False) is True
-                and user_input.get(CONF_SHOW_CONFIGURABLE_DATE, None) is None
-            ):
+            self._form_options.pop(CONF_SHOW_CONFIGURABLE_DATE, None)
+            self._form_options.update(user_input)
+            if not self._form_options.get(CONF_SHOW_CONFIGURABLE_DATE):
+                self._form_options.pop(CONF_SHOW_CONFIGURABLE_DATE, None)
+            if user_input.get(
+                CONF_SHOW_CONFIGURABLE, False
+            ) is True and not user_input.get(CONF_SHOW_CONFIGURABLE_DATE):
                 errors[CONF_SHOW_CONFIGURABLE_DATE] = "missing_configurable_start_date"
             if len(errors) == 0:
-                self.options.update(user_input)
-                output = await self._update_options()
-                await self.hass.config_entries.async_reload(self.config_entry.entry_id)
-                return output
+                return await self._update_options()
 
         return self.async_show_form(
             step_id="user",
@@ -349,9 +344,11 @@ class TauronAmiplusOptionsFlowHandler(config_entries.OptionsFlow):
                     ): bool,
                     vol.Optional(
                         CONF_SHOW_CONFIGURABLE_DATE,
-                        default=self.get_option(
-                            CONF_SHOW_CONFIGURABLE_DATE, vol.UNDEFINED
-                        ),
+                        description={
+                            "suggested_value": self.get_option(
+                                CONF_SHOW_CONFIGURABLE_DATE, None
+                            )
+                        },
                     ): selector({"date": {}}),
                     vol.Required(
                         CONF_STORE_STATISTICS,
@@ -364,13 +361,13 @@ class TauronAmiplusOptionsFlowHandler(config_entries.OptionsFlow):
 
     def get_option(self, key, default):
         return (
-            self.options.get(key, default)
-            if self.options.get(key, default) is not None
+            self._form_options.get(key, default)
+            if self._form_options.get(key, default) is not None
             else default
         )
 
     async def _update_options(self):
         """Update config entry options."""
         return self.async_create_entry(
-            title=self.config_entry.data.get(CONF_USERNAME), data=self.options
+            title=self.config_entry.data.get(CONF_USERNAME), data=self._form_options
         )

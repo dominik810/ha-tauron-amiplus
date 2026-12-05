@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+.storage/
+.codex-attachments/
+config_entry-*.json
+secrets.yaml
+*.zip
