@@ -61,12 +61,34 @@
           "show_12_months_sensors": "Enable calculating energy usage/generation for 12 months period",
           "show_configurable_sensors": "Enable calculating energy usage/generation for a configurable data period",
           "show_configurable_sensors_date": "Start date for configurable data period",
-          "store_statistics": "Store hourly statistics (for Energy dashboard)"
+          "store_statistics": "Store hourly statistics (for Energy dashboard)",
+          "net_metering_billing": "Enable G11 net-metering bill and credit estimates"
+        }
+      },
+      "billing": {
+        "title": "G11 net-metering settlement",
+        "description": "Enter unused credits after applying the ratio. An empty balance means zero. Verify each suggested rate against your own invoice.",
+        "data": {
+          "billing_start": "First day of the month following your settled invoice",
+          "opening_credits": "Opening credits by export month (YYYY-MM=kWh, one line per month)",
+          "credit_ratio": "Net-metering credit ratio",
+          "energy_price": "Energy (net PLN/kWh)",
+          "network_price": "Variable network charge (net PLN/kWh)",
+          "quality_price": "Quality charge (net PLN/kWh)",
+          "renewable_price": "Renewable energy charge (net PLN/kWh)",
+          "cogeneration_price": "Cogeneration charge (net PLN/kWh)",
+          "sales_fee": "Fixed sales fee (net PLN/month)",
+          "capacity_fee": "Capacity fee (net PLN/month)",
+          "network_fee": "Fixed network fee (net PLN/month)",
+          "subscription_fee": "Subscription fee (net PLN/month)",
+          "vat_percent": "VAT (%)"
         }
       }
     },
     "error": {
-      "missing_configurable_start_date": "Missing start date for configurable sensors"
+      "missing_configurable_start_date": "Missing start date for configurable sensors",
+      "invalid_billing_start": "Choose the first day of the current or an earlier month.",
+      "invalid_opening_credits": "Enter each month once as YYYY-MM=kWh, within the 12 months before the start date."
     }
   },
   "entity": {
@@ -130,6 +152,27 @@
       },
       "balanced_configurable": {
         "name": "Configurable balance"
+      },
+      "credit_balance": {
+        "name": "Net-metering credit balance"
+      },
+      "billing_import": {
+        "name": "Settlement import"
+      },
+      "billing_export": {
+        "name": "Settlement export"
+      },
+      "payable_energy": {
+        "name": "Payable energy"
+      },
+      "estimated_bill": {
+        "name": "Estimated bill for published data"
+      },
+      "forecast_bill": {
+        "name": "Forecast monthly bill"
+      },
+      "credit_depletion_date": {
+        "name": "Expected credit depletion date"
       }
     }
   }

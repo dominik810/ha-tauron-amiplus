@@ -17,6 +17,25 @@ To niezależny fork integracji **Piotra Machowskiego**, oparty na wersji **v2.7.
 
 Zakres danych wybierzesz w opcjach integracji. Nazwy encji i formularze są dostępne po polsku i angielsku. Nazwy nadane ręcznie w Home Assistant mają pierwszeństwo.
 
+## Rachunek i magazyn prosumencki (od v3.1)
+
+W **Ustawienia → Urządzenia i usługi → Tauron AMIplus → Konfiguruj** włącz **szacowanie faktury i magazynu**. Ten wariant obsługuje miesięczne faktury G11 w systemie opustów. Wybierz pierwszy dzień miesiąca po ostatniej fakturze oraz współczynnik 0,8 lub 0,7. Porównaj proponowane stawki netto, opłaty miesięczne i VAT ze swoją umową.
+
+Saldo wpisuje się w kWh po zastosowaniu opustu, osobno dla każdego miesiąca oddania. Przykładowy zapis jednego wiersza to `2026-06=35,5`. Suma wierszy powinna odpowiadać saldu końcowemu ostatniej faktury. Puste pole oznacza start od zera. Dane rozliczeniowe są zapisywane lokalnie dla danego licznika.
+
+| Nowa encja | Znaczenie |
+| --- | --- |
+| Magazyn prosumencki | Szacowane saldo po wykorzystaniu najstarszych kWh. Atrybuty podają pozostałą ilość i datę ważności każdej partii. |
+| Pobór rozliczeniowy i Oddanie rozliczeniowe | Osobne miesięczne sumy po zbilansowaniu każdej godziny. |
+| Energia do zapłaty | Pobór pozostający po wykorzystaniu dostępnego opustu, w kWh. |
+| Szacowany rachunek za opublikowane dane | Kwota brutto za pełne opłaty stałe miesiąca i dotąd zmierzoną energię. Atrybuty pokazują sprzedaż, dystrybucję, netto i VAT. |
+| Prognoza faktury na koniec miesiąca | Kwota brutto obliczona z tempa ostatnich 7 pełnych dni. Atrybuty zawierają również wariant 28-dniowy i faktyczną długość obu prób. |
+| Przewidywany dzień wyczerpania magazynu | Dzień, w którym saldo może się wyczerpać w tym miesiącu, albo zaobserwowany dzień wyczerpania. Encja jest niedostępna, gdy dane nie wskazują daty. |
+
+Obliczenia korzystają z pełnych dób czasu polskiego, również przy zmianie czasu. Integracja odtwarza historię z lokalnego archiwum i z Recordera, a brakujące profile z eLicznika pobiera partiami w tle. Atrybut `data_through` wskazuje ostatnią uwzględnioną datę. Przy luce rozliczenie zatrzymuje się na ostatnim ciągłym odczycie. Wewnętrzna luka lub opóźnienie przekraczające dwa dni wstrzymuje prognozę. Jeśli historyczna luka uniemożliwia zamknięcie miesiąca, można wznowić rozliczenie od salda potwierdzonego nowszą fakturą.
+
+Ilość płatnej energii wpływa na sprzedaż, składnik zmienny sieciowy i opłatę jakościową. OZE i kogeneracja zależą od całego zbilansowanego poboru. Model faktury szacuje ilości w pełnych kWh i zaokrągla netto oraz VAT każdej pozycji do groszy. Bieżące saldo pokazuje ułamki kWh. Prognozy używają stawek z opcji. Po zmianie umowy lub korekcie faktury uaktualnij ustawienia.
+
 ## Jak działa wersja 3
 
 - **Start HA.** Encje rejestrują się od razu. Pierwsze zapytanie do eLicznika rusza po uruchomieniu Home Assistant. Do uzyskania odpowiedzi encje mogą pokazywać stan „Niedostępny”.

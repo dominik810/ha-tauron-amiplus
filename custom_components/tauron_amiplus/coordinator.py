@@ -10,6 +10,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .balances import enrich, fill_archive
+from .billing import ENABLED, START, billing_values
 from .client import Portal, PortalError
 from .const import (
     CONF_METER_ID,
@@ -72,6 +73,7 @@ class Coordinator(DataUpdateCoordinator):
                 CONF_SHOW_GENERATION,
                 CONF_SHOW_BALANCED,
                 CONF_SHOW_BALANCED_YEAR,
+                ENABLED,
             )
         )
         directions = ("consumption", "generation") if need_feed else ("consumption",)
@@ -111,6 +113,10 @@ class Coordinator(DataUpdateCoordinator):
                     )
                 }
                 data = enrich(data, reports, self.progress)
+                if self._billing_enabled(data):
+                    data.update(
+                        billing_values(opts, self.progress.get("balances", {}), today)
+                    )
                 reports.deadline = None
         except (ClientError, TimeoutError, ValueError, PortalError) as err:
             message = str(err) if isinstance(err, PortalError) else type(err).__name__
@@ -119,9 +125,11 @@ class Coordinator(DataUpdateCoordinator):
                 message, retry_after=min(900 * 2 ** (self.failures - 1), 14400)
             ) from None
         self.failures = 0
-        if (opts.get(CONF_STORE_STATISTICS) or reports.balance_ranges) and (
-            self.import_task is None or self.import_task.done()
-        ):
+        if (
+            opts.get(CONF_STORE_STATISTICS)
+            or reports.balance_ranges
+            or self._billing_enabled(data)
+        ) and (self.import_task is None or self.import_task.done()):
             self.import_task = self.entry.async_create_background_task(
                 self.hass,
                 self._import(reports, today, data),
@@ -131,6 +139,14 @@ class Coordinator(DataUpdateCoordinator):
 
     async def _save(self):
         await self.store.async_save(self.progress)
+
+    def _billing_enabled(self, data):
+        tariff = data.get("tariff")
+        return (
+            self.entry.options.get(ENABLED)
+            and tariff
+            and str(tariff.value).upper() == "G11"
+        )
 
     async def _import(self, reports, today, original):
         opts = self.entry.options
@@ -150,10 +166,18 @@ class Coordinator(DataUpdateCoordinator):
                         self.progress,
                         self._save,
                     )
-                if reports.balance_ranges:
-                    await fill_archive(self.hass, meter, reports, self.progress, today)
+                billing = self._billing_enabled(original)
+                if reports.balance_ranges or billing:
+                    start = date.fromisoformat(opts[START]) if billing else None
+                    await fill_archive(
+                        self.hass, meter, reports, self.progress, today, start
+                    )
                     await self._save()
                     updated = enrich(original, reports, self.progress)
+                    if billing:
+                        updated.update(
+                            billing_values(opts, self.progress["balances"], today)
+                        )
                     if (
                         self.data is original
                         and original != updated

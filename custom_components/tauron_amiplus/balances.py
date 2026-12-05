@@ -39,12 +39,24 @@ def recorder_days(hass, meter, start, end):
     return result
 
 
-async def fill_archive(hass, meter, reports, state, today):
+async def fill_archive(hass, meter, reports, state, today, billing_start=None):
     """Read at most one month from SQLite and two older day profiles per cycle."""
     archive = state.setdefault("balances", {})
     deferred = state.setdefault("retry_balance", {})
-    end, _ = reports.tail_balance
-    start = min(reports.balance_ranges.values())
+    starts = list(reports.balance_ranges.values())
+    if billing_start is not None:
+        starts.append(billing_start)
+        end = today
+        if reports.tail_balance:
+            tail_day, tail = reports.tail_balance
+            if (
+                tail_day < today
+                and tail.attrs["reported_hours"] == tail.attrs["expected_hours"]
+            ):
+                archive[tail_day.isoformat()] = tail.attrs
+    else:
+        end, _ = reports.tail_balance
+    start = min(starts)
     for cache in (archive, deferred):
         for key in list(cache):
             if key < start.isoformat():
@@ -72,7 +84,8 @@ async def fill_archive(hass, meter, reports, state, today):
             archive[key] = balance.attrs
             deferred.pop(key, None)
         else:
-            deferred[key] = (today + 7 * DAY).isoformat()
+            retry_days = 1 if billing_start and day >= today - 3 * DAY else 7
+            deferred[key] = (today + retry_days * DAY).isoformat()
 
 
 def enrich(values, reports, state):

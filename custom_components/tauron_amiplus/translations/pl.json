@@ -51,9 +51,29 @@
   },
   "options": {
     "step": {
+      "billing": {
+        "title": "Rozliczenie G11 w systemie opustów",
+        "description": "Podaj niewykorzystane kWh już po opuście. Puste saldo oznacza 0 kWh. Sprawdź każdą proponowaną stawkę z własną fakturą.",
+        "data": {
+          "billing_start": "Pierwszy dzień miesiąca po ostatniej rozliczonej fakturze",
+          "opening_credits": "Saldo otwarcia według miesiąca oddania (RRRR-MM=kWh, osobny wiersz dla każdego miesiąca)",
+          "credit_ratio": "Współczynnik opustu",
+          "energy_price": "Energia czynna (zł/kWh netto)",
+          "network_price": "Składnik zmienny sieciowy (zł/kWh netto)",
+          "quality_price": "Stawka jakościowa (zł/kWh netto)",
+          "renewable_price": "Opłata OZE (zł/kWh netto)",
+          "cogeneration_price": "Opłata kogeneracyjna (zł/kWh netto)",
+          "sales_fee": "Stała opłata sprzedażowa (zł/mies. netto)",
+          "capacity_fee": "Opłata mocowa (zł/mies. netto)",
+          "network_fee": "Stała opłata sieciowa (zł/mies. netto)",
+          "subscription_fee": "Abonament (zł/mies. netto)",
+          "vat_percent": "VAT (%)"
+        }
+      },
       "user": {
         "description": "Wybierz dane, które mają być pobrane przez integrację.\nAby ograniczyć użycie zasobów nie włączaj pozycji, które nie są potrzebne.",
         "data": {
+          "net_metering_billing": "Włącz szacowanie faktury i magazynu (G11, net-metering)",
           "show_generation_sensors": "Pobieranie danych o energii oddanej",
           "show_balanced_sensors": "Obliczanie bilansowania godzinowego",
           "show_balanced_year_sensors": "Obliczanie bilansowania godzinowego dla aktualnego roku",
@@ -65,11 +85,34 @@
       }
     },
     "error": {
+      "invalid_billing_start": "Wybierz pierwszy dzień bieżącego lub wcześniejszego miesiąca.",
+      "invalid_opening_credits": "Podaj każdy miesiąc raz w formacie RRRR-MM=kWh, w ciągu 12 miesięcy przed datą początkową.",
       "missing_configurable_start_date": "Nie skonfigurowano początku okresu dla sensorów konfigurowalnych"
     }
   },
   "entity": {
     "sensor": {
+      "credit_balance": {
+        "name": "Magazyn prosumencki"
+      },
+      "billing_import": {
+        "name": "Pobór rozliczeniowy"
+      },
+      "billing_export": {
+        "name": "Oddanie rozliczeniowe"
+      },
+      "payable_energy": {
+        "name": "Energia do zapłaty"
+      },
+      "estimated_bill": {
+        "name": "Szacowany rachunek za opublikowane dane"
+      },
+      "forecast_bill": {
+        "name": "Prognoza faktury na koniec miesiąca"
+      },
+      "credit_depletion_date": {
+        "name": "Przewidywany dzień wyczerpania magazynu"
+      },
       "tariff": {
         "name": "Taryfa licznika"
       },

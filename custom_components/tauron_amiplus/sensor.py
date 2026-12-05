@@ -5,6 +5,8 @@ from homeassistant.const import EntityCategory, UnitOfEnergy
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .billing import DATE_KEY, ENABLED, ENERGY_KEYS, MONEY_KEYS
+
 from .const import (
     CONF_METER_ID,
     CONF_METER_NAME,
@@ -47,7 +49,10 @@ def enabled_legacy(key, options):
 
 async def async_setup_entry(hass, entry, async_add_entities):
     keys = [k for k in SENSOR_TYPES if enabled_legacy(k, entry.options)]
-    async_add_entities(TauronSensor(entry, k) for k in [*keys, *EXTRA])
+    keys.extend(EXTRA)
+    if entry.options.get(ENABLED):
+        keys.extend((*ENERGY_KEYS, *MONEY_KEYS, DATE_KEY))
+    async_add_entities(TauronSensor(entry, k) for k in keys)
 
 
 class TauronSensor(CoordinatorEntity, SensorEntity):
@@ -70,6 +75,16 @@ class TauronSensor(CoordinatorEntity, SensorEntity):
         if key in EXTRA:
             self._attr_device_class = EXTRA[key]
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        elif key == DATE_KEY:
+            self._attr_device_class = SensorDeviceClass.DATE
+        elif key in MONEY_KEYS:
+            self._attr_device_class = SensorDeviceClass.MONETARY
+            self._attr_native_unit_of_measurement = "PLN"
+            self._attr_suggested_display_precision = 2
+        elif key in ENERGY_KEYS:
+            self._attr_device_class = SensorDeviceClass.ENERGY
+            self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+            self._attr_suggested_display_precision = 2
         else:
             self._attr_state_class = SENSOR_TYPES[key]
             self._attr_device_class = SensorDeviceClass.ENERGY

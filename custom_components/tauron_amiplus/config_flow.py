@@ -1,6 +1,7 @@
 """Config flow to configure TAURON component."""
 
 import re
+from datetime import date, datetime
 
 import voluptuous as vol
 from aiohttp import ClientError
@@ -11,6 +12,8 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.selector import selector
 
 from .client import Portal, PortalError
+from .billing import BUCKETS, ENABLED, RATES, RATIO, START, opening_credits
+from .model import WARSAW
 from .const import (
     CONF_METER_ID,
     CONF_METER_NAME,
@@ -90,9 +93,11 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 except (PortalError, ClientError, TimeoutError) as err:
                     errors = {"base": "server_no_connection"}
                     description_placeholders = {
-                        "error_info": str(err)
-                        if isinstance(err, PortalError)
-                        else type(err).__name__
+                        "error_info": (
+                            str(err)
+                            if isinstance(err, PortalError)
+                            else type(err).__name__
+                        )
                     }
 
             return self.async_show_form(
@@ -316,12 +321,17 @@ class TauronAmiplusOptionsFlowHandler(config_entries.OptionsFlow):
             ) is True and not user_input.get(CONF_SHOW_CONFIGURABLE_DATE):
                 errors[CONF_SHOW_CONFIGURABLE_DATE] = "missing_configurable_start_date"
             if len(errors) == 0:
+                if self._form_options.get(ENABLED):
+                    return await self.async_step_billing()
                 return await self._update_options()
 
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
                 {
+                    vol.Required(
+                        ENABLED, default=self.get_option(ENABLED, False)
+                    ): bool,
                     vol.Required(
                         CONF_SHOW_GENERATION,
                         default=self.get_option(CONF_SHOW_GENERATION, False),
@@ -357,6 +367,60 @@ class TauronAmiplusOptionsFlowHandler(config_entries.OptionsFlow):
                 }
             ),
             errors=errors,
+        )
+
+    async def async_step_billing(self, user_input=None):
+        today = datetime.now(WARSAW).date()
+        values = dict(self._form_options)
+        errors = {}
+        if user_input is not None:
+            values.update(user_input)
+            values[BUCKETS] = user_input.get(BUCKETS, "").strip()
+            try:
+                start = date.fromisoformat(values[START])
+                if start.day != 1 or start > today:
+                    raise ValueError
+            except ValueError:
+                errors[START] = "invalid_billing_start"
+            if not errors:
+                try:
+                    opening_credits(values[BUCKETS], start)
+                except (ValueError, OverflowError):
+                    errors[BUCKETS] = "invalid_opening_credits"
+            if not errors:
+                self._form_options = values
+                return await self._update_options()
+
+        fields = {
+            vol.Required(
+                START, default=values.get(START, today.replace(day=1).isoformat())
+            ): selector({"date": {}}),
+            vol.Optional(
+                BUCKETS, description={"suggested_value": values.get(BUCKETS, "")}
+            ): selector({"text": {"multiline": True}}),
+            vol.Required(RATIO, default=values.get(RATIO, "0.8")): selector(
+                {"select": {"options": ["0.8", "0.7"]}}
+            ),
+        }
+        for key, default in RATES.items():
+            step = "any" if key.endswith("_price") else 0.01
+            fields[vol.Required(key, default=float(values.get(key, default)))] = (
+                selector(
+                    {
+                        "number": {
+                            "mode": "box",
+                            "min": 0,
+                            "max": 100 if key == "vat_percent" else 9999,
+                            "step": step,
+                        }
+                    }
+                )
+            )
+        return self.async_show_form(
+            step_id="billing",
+            data_schema=vol.Schema(fields),
+            errors=errors,
+            last_step=True,
         )
 
     def get_option(self, key, default):
