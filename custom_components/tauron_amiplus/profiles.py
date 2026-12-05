@@ -30,6 +30,8 @@ class Reports:
         self.cache = {}
         self.deadline = None
         self.errors = set()
+        self.error_reasons = {}
+        self.year_retry_available = True
         self.balance_ranges = {}
         self.tail_balance = None
 
@@ -41,12 +43,31 @@ class Reports:
             start, end = date(day.year, 1, 1), date(day.year, 12, 31)
         key = (kind, start, direction)
         if key not in self.cache:
-            try:
-                async with asyncio.timeout_at(self.deadline):
-                    result = await self.portal.profile(kind, start, end, direction)
-            except (ReportUnavailable, ClientError, TimeoutError):
-                self.errors.add(key)
-                result = {}
+            while True:
+                try:
+                    async with asyncio.timeout_at(self.deadline):
+                        result = await self.portal.profile(kind, start, end, direction)
+                    break
+                except (ReportUnavailable, ClientError, TimeoutError) as err:
+                    reason = type(err).__name__
+                    if isinstance(err, ReportUnavailable) and str(err) in {
+                        "HTTP 500",
+                        "HTTP 502",
+                        "HTTP 503",
+                        "HTTP 504",
+                    }:
+                        reason = str(err)
+                    time_left = (
+                        self.deadline is None
+                        or self.deadline - asyncio.get_running_loop().time() >= 15
+                    )
+                    if kind == "year" and self.year_retry_available and time_left:
+                        self.year_retry_available = False
+                        continue
+                    self.errors.add(key)
+                    self.error_reasons[key] = reason
+                    result = {}
+                    break
             self.cache[key] = result
         return self.cache[key]
 

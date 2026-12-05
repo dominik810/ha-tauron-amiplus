@@ -39,7 +39,9 @@ def recorder_days(hass, meter, start, end):
     return result
 
 
-async def fill_archive(hass, meter, reports, state, today, billing_start=None):
+async def fill_archive(
+    hass, meter, reports, state, today, billing_start=None, *, retain_from=None
+):
     """Read at most one month from SQLite and two older day profiles per cycle."""
     archive = state.setdefault("balances", {})
     deferred = state.setdefault("retry_balance", {})
@@ -57,9 +59,10 @@ async def fill_archive(hass, meter, reports, state, today, billing_start=None):
     else:
         end, _ = reports.tail_balance
     start = min(starts)
+    prune_before = min(start, retain_from or start).isoformat()
     for cache in (archive, deferred):
         for key in list(cache):
-            if key < start.isoformat():
+            if key < prune_before:
                 del cache[key]
     missing = []
     day = end - DAY

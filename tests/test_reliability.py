@@ -132,6 +132,77 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         attrs = balances.enrich(data, r, archive)[key].attrs
         self.assertEqual((attrs["sum_consumption"], attrs["sum_generation"]), (7, -4))
 
+    async def test_one_annual_outage_recovers_all_four_sensors(self):
+        attempts = 0
+
+        async def profile(kind, start, end, direction):
+            nonlocal attempts
+            if kind == "year":
+                if direction == "generation" and start.year == D.year:
+                    attempts += 1
+                    if attempts == 1:
+                        raise TimeoutError
+                rows = [
+                    {"Period": f"{start.year}-{n:02}", "Sum": 30} for n in range(1, 13)
+                ]
+            elif kind == "month":
+                from calendar import monthrange
+
+                rows = [
+                    {"Period": str(start.replace(day=n)), "Sum": 1}
+                    for n in range(
+                        1,
+                        (
+                            4
+                            if start == D.replace(day=1)
+                            else monthrange(start.year, start.month)[1]
+                        )
+                        + 1,
+                    )
+                ]
+            else:
+                return {"allData": [{"Hour": h, "EC": 1} for h in range(1, 25)]}
+            return {"allData": rows, "sum": sum(r["Sum"] for r in rows)}
+
+        portal = SimpleNamespace(
+            tariff="G11", readings=AsyncMock(return_value=[]), profile=profile
+        )
+        reports = Reports(portal)
+        data = await snapshot(reports, D, ("consumption", "generation"), True, None)
+        self.assertEqual(attempts, 2)
+        self.assertFalse(reports.errors)
+        for key in (
+            "generation_yearly",
+            "generation_last_12_months",
+            "balanced_yearly",
+            "balanced_last_12_months",
+        ):
+            self.assertIn(key, data)
+        self.assertEqual(data["balanced_yearly"].value, 0)
+
+    async def test_failed_year_keeps_archive_and_bounds_retries(self):
+        from custom_components.tauron_amiplus.coordinator import archive_boundary
+        from custom_components.tauron_amiplus.const import CONF_SHOW_BALANCED_YEAR
+
+        portal = SimpleNamespace(profile=AsyncMock(side_effect=TimeoutError))
+        reports = Reports(portal)
+        for _ in range(2):
+            self.assertEqual(await reports.profile("year", D, "generation"), {})
+        self.assertEqual(portal.profile.await_count, 2)
+        self.assertEqual(list(reports.error_reasons.values()), ["TimeoutError"])
+        reports.balance_ranges = {"balanced_monthly": D.replace(day=1)}
+        reports.tail_balance = (D.replace(day=1), Value(0))
+        state = {"balances": {"2026-06-01": {}, "2025-01-01": {}}}
+        await balances.fill_archive(
+            None,
+            "meter",
+            reports,
+            state,
+            D,
+            retain_from=archive_boundary({CONF_SHOW_BALANCED_YEAR: True}, D),
+        )
+        self.assertEqual(list(state["balances"]), ["2026-06-01"])
+
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
     def portal(self):

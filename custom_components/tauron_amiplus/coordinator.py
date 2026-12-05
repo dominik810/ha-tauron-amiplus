@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from aiohttp import ClientError
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -25,11 +25,28 @@ from .const import (
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
 )
-from .model import WARSAW
+from .model import WARSAW, anniversary
 from .profiles import Reports, snapshot
 from .statistics import import_hours
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def archive_boundary(options, today):
+    """Keep the configured windows even when a report for one window fails."""
+    starts = [today.replace(day=1)]
+    if options.get(CONF_SHOW_BALANCED_YEAR):
+        starts.append(today.replace(month=1, day=1))
+    if options.get(CONF_SHOW_BALANCED):
+        if options.get(CONF_SHOW_12_MONTHS):
+            starts.append(anniversary(today))
+        if options.get(CONF_SHOW_CONFIGURABLE) and options.get(
+            CONF_SHOW_CONFIGURABLE_DATE
+        ):
+            starts.append(date.fromisoformat(options[CONF_SHOW_CONFIGURABLE_DATE]))
+    if options.get(ENABLED):
+        starts.append(date.fromisoformat(options[START]))
+    return min(starts)
 
 
 class Coordinator(DataUpdateCoordinator):
@@ -52,6 +69,8 @@ class Coordinator(DataUpdateCoordinator):
         self.closed = False
         self.import_status = {}
         self.report_errors = []
+        self.report_error_details = []
+        self.partial_failures = 0
         self.failures = 0
         self.data = {}
 
@@ -101,6 +120,17 @@ class Coordinator(DataUpdateCoordinator):
                 self.report_errors = sorted(
                     {f"{kind}/{dr}" for kind, _, dr in reports.errors}
                 )
+                self.report_error_details = [
+                    {
+                        "profile": kind,
+                        "period_start": str(first),
+                        "direction": dr,
+                        "reason": reason,
+                    }
+                    for (kind, first, dr), reason in sorted(
+                        reports.error_reasons.items()
+                    )
+                ]
                 if not any(k.startswith("consumption_") for k in data):
                     raise PortalError("Brak danych o poborze")
                 reports.balance_ranges = {
@@ -125,6 +155,15 @@ class Coordinator(DataUpdateCoordinator):
                 message, retry_after=min(900 * 2 ** (self.failures - 1), 14400)
             ) from None
         self.failures = 0
+        if any(kind == "year" for kind, _, _ in reports.errors):
+            self.partial_failures = min(5, self.partial_failures + 1)
+            self.update_interval = min(
+                DEFAULT_UPDATE_INTERVAL,
+                timedelta(minutes=15 * 2 ** (self.partial_failures - 1)),
+            )
+        else:
+            self.partial_failures = 0
+            self.update_interval = DEFAULT_UPDATE_INTERVAL
         if (
             opts.get(CONF_STORE_STATISTICS)
             or reports.balance_ranges
@@ -170,7 +209,13 @@ class Coordinator(DataUpdateCoordinator):
                 if reports.balance_ranges or billing:
                     start = date.fromisoformat(opts[START]) if billing else None
                     await fill_archive(
-                        self.hass, meter, reports, self.progress, today, start
+                        self.hass,
+                        meter,
+                        reports,
+                        self.progress,
+                        today,
+                        start,
+                        retain_from=archive_boundary(opts, today),
                     )
                     await self._save()
                     updated = enrich(original, reports, self.progress)
