@@ -17,6 +17,12 @@ To niezależny fork integracji **Piotra Machowskiego**, oparty na wersji **v2.7.
 
 Zakres danych wybierzesz w opcjach integracji. Nazwy encji i formularze są dostępne po polsku i angielsku. Nazwy nadane ręcznie w Home Assistant mają pierwszeństwo.
 
+## Pulpit Energia domu
+
+Trzy widoki pokazują ostatni odczyt, porównanie poboru i oddania oraz miesięczne rozliczenie prosumenta. Kafelki Mushroom otwierają szczegóły encji, a wykres ApexCharts pokazuje siedmiodniową historię salda magazynu. Przy jednym liczniku pulpit sam dobiera encje.
+
+[Instrukcja instalacji pulpitu](dashboard/energia-domu/README.md) · [Pobierz ZIP pulpitu](https://github.com/dominik810/ha-tauron-amiplus/releases/download/v3.1.2/energia-domu-dashboard.zip)
+
 ## Rachunek i magazyn prosumencki (od v3.1)
 
 W **Ustawienia → Urządzenia i usługi → Tauron AMIplus → Konfiguruj** włącz **szacowanie faktury i magazynu**. Ten wariant obsługuje miesięczne faktury G11 w systemie opustów. Wybierz pierwszy dzień miesiąca po ostatniej fakturze oraz współczynnik 0,8 lub 0,7. Porównaj proponowane stawki netto, opłaty miesięczne i VAT ze swoją umową.
