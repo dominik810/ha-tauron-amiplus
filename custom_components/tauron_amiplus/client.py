@@ -5,7 +5,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientOSError, ClientSSLError, ClientTimeout
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
@@ -90,11 +90,37 @@ class Portal:
         self.confirmed = False
         self.meter = None
         self.can_renew = False
+        self.select_retry = False
+        self.request_stage = None
 
     async def close(self):
         self.session.detach()
 
     async def request(self, method, url, **kwargs):
+        if url == CONST_URL_SELECT_METER:
+            self.request_stage = "select_meter"
+        elif method == "POST" and "username" in kwargs.get("data", {}):
+            self.request_stage = "submit_login"
+        elif url == CONST_URL_SERVICE:
+            self.request_stage = "meter_list"
+        elif url == CONST_URL_LOGIN:
+            self.request_stage = "login_page"
+        elif url in (CONST_URL_READINGS, self.chart_url):
+            self.request_stage = "report"
+        else:
+            self.request_stage = "login_redirect"
+        try:
+            return await self._request_once(method, url, **kwargs)
+        except ClientSSLError:
+            raise
+        except (TimeoutError, ClientOSError):
+            if not self.select_retry or (method != "GET" and url != CONST_URL_SELECT_METER):
+                raise
+            # Only one repeat within the coordinator's existing 60 s selection budget.
+            self.select_retry = False
+            return await self._request_once(method, url, **kwargs)
+
+    async def _request_once(self, method, url, **kwargs):
         async with self.session.request(method, url, **kwargs) as response:
             if response.status == 401:
                 raise SessionExpired("Sesja eLicznika wygasła")
@@ -169,10 +195,14 @@ class Portal:
     async def select(self, meter):
         self.meter = meter
         self.can_renew = True
+        self.select_retry = True
+        self.request_stage = None
         try:
             await self._select(meter)
         except SessionExpired:
             await self._renew()
+        finally:
+            self.select_retry = False
 
     async def _renew(self):
         if not self.can_renew:

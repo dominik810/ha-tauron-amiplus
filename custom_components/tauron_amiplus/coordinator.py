@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import date, datetime, timedelta
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientOSError, ClientSSLError
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -73,6 +73,9 @@ class Coordinator(DataUpdateCoordinator):
         self.partial_failures = 0
         self.failures = 0
         self.data = {}
+        self.last_attempt_at = None
+        self.last_success_at = None
+        self.last_failure = None
 
     async def _async_update_data(self):
         if self.closed:
@@ -103,11 +106,16 @@ class Coordinator(DataUpdateCoordinator):
         )
         try:
             async with self.lock:
-                today = datetime.now(WARSAW).date()
+                now = datetime.now(WARSAW)
+                self.last_attempt_at = now.isoformat(timespec="seconds")
+                today = now.date()
+                stage = "load_progress"
                 if self.progress is None:
                     self.progress = await self.store.async_load() or {}
+                stage = "portal_selection"
                 async with asyncio.timeout(60):
                     await self.portal.select(self.entry.data[CONF_METER_ID])
+                stage = "reports"
                 reports = Reports(self.portal)
                 reports.deadline = asyncio.get_running_loop().time() + 90
                 data = await snapshot(
@@ -150,10 +158,25 @@ class Coordinator(DataUpdateCoordinator):
                 reports.deadline = None
         except (ClientError, TimeoutError, ValueError, PortalError) as err:
             message = str(err) if isinstance(err, PortalError) else type(err).__name__
-            self.failures = min(self.failures + 1, 5)
-            raise UpdateFailed(
-                message, retry_after=min(900 * 2 ** (self.failures - 1), 14400)
-            ) from None
+            self.failures += 1
+            delay = min(900 * 2 ** min(self.failures - 1, 4), 14400)
+            if stage == "portal_selection":
+                stage = self.portal.request_stage or stage
+            if isinstance(err, (TimeoutError, ClientOSError)) and not isinstance(err, ClientSSLError):
+                network_delays = (120, 300, 900, 1800, 3600, 7200, 14400)
+                delay = network_delays[min(self.failures, len(network_delays)) - 1]
+                message = f"{type(err).__name__} ({stage})"
+            self.last_failure = {
+                "at": datetime.now(WARSAW).isoformat(timespec="seconds"),
+                "stage": stage,
+                "type": type(err).__name__,
+                "retry_after_seconds": delay,
+            }
+            if isinstance(err, ClientOSError) and isinstance(err.errno, int):
+                self.last_failure["errno"] = err.errno
+                message += f" errno={err.errno}"
+            raise UpdateFailed(message, retry_after=delay) from None
+        self.last_success_at = datetime.now(WARSAW).isoformat(timespec="seconds")
         self.failures = 0
         if any(kind == "year" for kind, _, _ in reports.errors):
             self.partial_failures = min(5, self.partial_failures + 1)

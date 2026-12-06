@@ -39,7 +39,7 @@ Ilość płatnej energii wpływa na sprzedaż, składnik zmienny sieciowy i opł
 ## Jak działa wersja 3
 
 - **Start HA.** Encje rejestrują się od razu. Pierwsze zapytanie do eLicznika rusza po uruchomieniu Home Assistant. Do uzyskania odpowiedzi encje mogą pokazywać stan „Niedostępny”.
-- **Odświeżanie.** Integracja standardowo sprawdza portal co cztery godziny. W ramach jednego cyklu ponownie wykorzystuje pobrane raporty. Przy przejściowym błędzie ponawia próbę z rosnącym odstępem.
+- **Odświeżanie.** Integracja standardowo sprawdza portal co cztery godziny. W ramach jednego cyklu ponownie wykorzystuje pobrane raporty. Po przekroczeniu limitu czasu lub przejściowym błędzie połączenia kolejne próby następują po 2, 5, 15, 30, 60, 120 i maksymalnie 240 minutach. W diagnostyce sprawdzisz czas ostatniego udanego odczytu, etap ostatniego błędu i liczbę kolejnych nieudanych prób. Po odzyskaniu połączenia licznik niepowodzeń wraca do zera.
 - **Historia.** Import godzinowy uzupełnia do czterech dat na cykl i zapisuje postęp. Brak pomiaru pozostaje luką. Przy trwałej luce integracja może przejść do późniejszych danych.
 - **Bilans.** Gdy TAURON opublikuje pobór wcześniej niż oddanie, integracja porównuje dane ze wspólnego okresu. Przy podsumowaniu dobowym uwzględnia godziny opublikowane dla obu kierunków.
 

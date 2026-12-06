@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 if find_spec("homeassistant") is None:
     raise unittest.SkipTest("Run under Home Assistant Core 2026.12.0")
 
+from aiohttp import ClientOSError
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
 from custom_components.tauron_amiplus import balances
@@ -233,6 +234,46 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaises(exception):
                 await p.meters()
+
+    async def test_selection_timeout_retries_once(self):
+        p = self.portal()
+        p.meters = AsyncMock(return_value={"one": {"meter_type": "X"}})
+        p._request_once = AsyncMock(side_effect=[
+            TimeoutError(), ("<html/>", CONST_URL_SERVICE, None, 200)])
+        await p.select("one")
+        self.assertTrue(p.confirmed)
+        self.assertEqual(p._request_once.await_count, 2)
+        self.assertFalse(p.select_retry)
+        p._request_once = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            await p.select("one")
+        self.assertEqual(p._request_once.await_count, 2)
+        self.assertFalse(p.confirmed)
+        self.assertFalse(p.select_retry)
+
+    async def test_timeout_does_not_resubmit_credentials(self):
+        p = self.portal()
+        p.select_retry = True
+        p._request_once = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            await p.request("POST", CONST_URL_LOGIN, data={"username":"test"})
+        self.assertEqual(p.request_stage, "submit_login")
+        p._request_once.assert_awaited_once()
+
+    async def test_connection_error_during_selection(self):
+        portal = self.portal()
+        portal.meters = AsyncMock(return_value={"one": {"meter_type": "X"}})
+        portal._request_once = AsyncMock(side_effect=[
+            ClientOSError(104, "connection reset"), ("<html/>", CONST_URL_SERVICE, None, 200)
+        ])
+        await portal.select("one")
+        self.assertTrue(portal.confirmed)
+        self.assertEqual(portal._request_once.await_count, 2)
+        portal.select_retry = True
+        portal._request_once = AsyncMock(side_effect=ClientOSError(104, "connection reset"))
+        with self.assertRaises(ClientOSError):
+            await portal.request("POST", CONST_URL_LOGIN, data={"username": "test"})
+        portal._request_once.assert_awaited_once()
 
     async def test_multiple_meters_fail_closed(self):
         p = self.portal()
