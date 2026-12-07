@@ -21,6 +21,12 @@ Zakres danych wybierzesz w opcjach integracji. Nazwy encji i formularze są dost
 
 Trzy widoki pokazują ostatni odczyt, porównanie poboru i oddania oraz miesięczne rozliczenie prosumenta. Kafelki Mushroom otwierają szczegóły encji, a wykres ApexCharts pokazuje siedmiodniową historię salda magazynu. Przy jednym liczniku pulpit sam dobiera encje.
 
+Mobilny widok Home Assistant z danymi demonstracyjnymi. Kliknij zrzut, aby go powiększyć.
+
+| Przegląd | Energia | Rozliczenie |
+| --- | --- | --- |
+| [<img src="dashboard/energia-domu/screenshots/przeglad.png" width="245" alt="Prognoza rachunku, profil dobowy i wykres salda magazynu">](dashboard/energia-domu/screenshots/przeglad.png) | [<img src="dashboard/energia-domu/screenshots/energia.png" width="245" alt="Pobór, oddanie i bilans dla różnych okresów">](dashboard/energia-domu/screenshots/energia.png) | [<img src="dashboard/energia-domu/screenshots/rozliczenie.png" width="245" alt="Magazyn prosumencki, składniki rachunku i warianty prognozy">](dashboard/energia-domu/screenshots/rozliczenie.png) |
+
 [Instrukcja instalacji pulpitu](dashboard/energia-domu/README.md) · [Pobierz ZIP pulpitu](https://github.com/dominik810/ha-tauron-amiplus/releases/download/v3.1.2/energia-domu-dashboard.zip)
 
 ## Rachunek i magazyn prosumencki (od v3.1)

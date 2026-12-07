@@ -2,6 +2,14 @@
 
 Pulpit dla integracji Tauron AMIplus. Przy jednym liczniku automatycznie znajduje jego encje w lokalnym rejestrze Home Assistant, również po zmianie ich nazw lub identyfikatorów.
 
+## Zrzuty ekranu
+
+Mobilny widok Home Assistant z danymi demonstracyjnymi. Kliknij zrzut, aby go powiększyć.
+
+| Przegląd | Energia | Rozliczenie |
+| --- | --- | --- |
+| [<img src="screenshots/przeglad.png" width="245" alt="Prognoza rachunku, profil dobowy i wykres salda magazynu">](screenshots/przeglad.png) | [<img src="screenshots/energia.png" width="245" alt="Pobór, oddanie i bilans dla różnych okresów">](screenshots/energia.png) | [<img src="screenshots/rozliczenie.png" width="245" alt="Magazyn prosumencki, składniki rachunku i warianty prognozy">](screenshots/rozliczenie.png) |
+
 ## Wymagania
 
 Użyj integracji Tauron AMIplus 3.1.2 i zarejestruj w HA zasoby dwóch kart z HACS. Mushroom dostarcza kafelki i nagłówki, a ApexCharts rysuje historię salda magazynu. [Mushroom](https://github.com/piitaya/lovelace-mushroom) · [ApexCharts Card](https://github.com/RomRider/apexcharts-card)
