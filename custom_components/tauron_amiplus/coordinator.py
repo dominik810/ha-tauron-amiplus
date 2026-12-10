@@ -11,7 +11,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .balances import enrich, fill_archive
 from .billing import ENABLED, START, billing_values
-from .client import Portal, PortalError
+from .client import LoginDeferred, LoginRateLimited, Portal, PortalError
 from .const import (
     CONF_METER_ID,
     CONF_METER_NAME,
@@ -24,6 +24,9 @@ from .const import (
     CONF_STORE_STATISTICS,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    LOGIN_LIMIT_DELAYS,
+    MAX_LOGINS_PER_DAY,
+    MIN_LOGIN_GAP,
 )
 from .model import WARSAW, anniversary
 from .profiles import Reports, snapshot
@@ -61,6 +64,7 @@ class Coordinator(DataUpdateCoordinator):
         )
         self.entry = entry
         self.portal = Portal(hass, entry.data["username"], entry.data["password"])
+        self.portal.login_guard = self._login_guard
         self.lock = asyncio.Lock()
         self.store = Store(hass, 1, f"{DOMAIN}.progress.{entry.entry_id}")
         self.progress = None
@@ -76,6 +80,53 @@ class Coordinator(DataUpdateCoordinator):
         self.last_attempt_at = None
         self.last_success_at = None
         self.last_failure = None
+
+    def _login_state(self):
+        return self.progress.setdefault("login", {})
+
+    def _login_guard(self):
+        """Spend the persisted login budget, also across restarts and reloads."""
+        now = datetime.now(WARSAW)
+        state = self._login_state()
+        logins = [
+            t
+            for t in state.get("attempts", [])
+            if now - datetime.fromisoformat(t) < timedelta(days=1)
+        ]
+        wait = timedelta(0)
+        if logins:
+            wait = datetime.fromisoformat(logins[-1]) + MIN_LOGIN_GAP - now
+        if len(logins) >= MAX_LOGINS_PER_DAY:
+            wait = max(
+                wait,
+                datetime.fromisoformat(logins[-MAX_LOGINS_PER_DAY])
+                + timedelta(days=1)
+                - now,
+            )
+        if wait > timedelta(0):
+            state["attempts"] = logins
+            raise LoginDeferred(
+                "Wstrzymano logowanie, aby nie przekroczyć limitu eLicznika",
+                int(wait.total_seconds()) + 1,
+            )
+        state["attempts"] = [*logins, now.isoformat(timespec="seconds")]
+
+    def _record_limit(self):
+        """Block every login until TAURON had time to lift the limit."""
+        state = self._login_state()
+        hits = state.get("limit_hits", 0) + 1
+        wait = LOGIN_LIMIT_DELAYS[min(hits, len(LOGIN_LIMIT_DELAYS)) - 1]
+        state["limit_hits"] = hits
+        state["blocked_until"] = (datetime.now(WARSAW) + wait).isoformat(
+            timespec="seconds"
+        )
+        return int(wait.total_seconds())
+
+    def _blocked_for(self, now):
+        until = self._login_state().get("blocked_until")
+        if until is None:
+            return 0
+        return max(0, int((datetime.fromisoformat(until) - now).total_seconds()))
 
     async def _async_update_data(self):
         if self.closed:
@@ -112,6 +163,12 @@ class Coordinator(DataUpdateCoordinator):
                 stage = "load_progress"
                 if self.progress is None:
                     self.progress = await self.store.async_load() or {}
+                if blocked := self._blocked_for(now):
+                    stage = "login_limit_wait"
+                    raise LoginDeferred(
+                        "Portal ograniczył liczbę logowań, czekam przed kolejną próbą",
+                        blocked,
+                    )
                 stage = "portal_selection"
                 async with asyncio.timeout(60):
                     await self.portal.select(self.entry.data[CONF_METER_ID])
@@ -159,10 +216,24 @@ class Coordinator(DataUpdateCoordinator):
         except (ClientError, TimeoutError, ValueError, PortalError) as err:
             message = str(err) if isinstance(err, PortalError) else type(err).__name__
             self.failures += 1
-            delay = min(900 * 2 ** min(self.failures - 1, 4), 14400)
+            # Most failures happen after a full login, so retry slowly.
+            delay = min(1800 * 2 ** min(self.failures - 1, 4), 21600)
             if stage == "portal_selection":
                 stage = self.portal.request_stage or stage
-            if isinstance(err, (TimeoutError, ClientOSError)) and not isinstance(err, ClientSSLError):
+            if isinstance(err, LoginRateLimited) and self.progress is not None:
+                delay = self._record_limit()
+                message = f"{message}; kolejna próba za {delay // 3600} h"
+                _LOGGER.warning(
+                    "eLicznik ograniczył liczbę logowań. Kolejna próba za %s h",
+                    delay // 3600,
+                )
+            elif isinstance(err, LoginDeferred):
+                # No request was sent. Do not count it as a portal failure.
+                self.failures -= 1
+                delay = err.retry_after
+            elif isinstance(err, (TimeoutError, ClientOSError)) and not isinstance(
+                err, ClientSSLError
+            ):
                 network_delays = (120, 300, 900, 1800, 3600, 7200, 14400)
                 delay = network_delays[min(self.failures, len(network_delays)) - 1]
                 message = f"{type(err).__name__} ({stage})"
@@ -175,14 +246,21 @@ class Coordinator(DataUpdateCoordinator):
             if isinstance(err, ClientOSError) and isinstance(err.errno, int):
                 self.last_failure["errno"] = err.errno
                 message += f" errno={err.errno}"
+            if self.progress is not None:
+                await self._save()
             raise UpdateFailed(message, retry_after=delay) from None
         self.last_success_at = datetime.now(WARSAW).isoformat(timespec="seconds")
         self.failures = 0
+        login = self._login_state()
+        login.pop("blocked_until", None)
+        login.pop("limit_hits", None)
+        await self._save()
         if any(kind == "year" for kind, _, _ in reports.errors):
-            self.partial_failures = min(5, self.partial_failures + 1)
+            # Each early retry may need another login. Start at one hour.
+            self.partial_failures = min(4, self.partial_failures + 1)
             self.update_interval = min(
                 DEFAULT_UPDATE_INTERVAL,
-                timedelta(minutes=15 * 2 ** (self.partial_failures - 1)),
+                timedelta(minutes=60 * 2 ** (self.partial_failures - 1)),
             )
         else:
             self.partial_failures = 0
@@ -255,6 +333,11 @@ class Coordinator(DataUpdateCoordinator):
         except ConfigEntryAuthFailed:
             self.import_status = {"error": "invalid_auth"}
             self.entry.async_start_reauth_if_available(self.hass)
+        except LoginRateLimited as err:
+            self.import_status = {"error": type(err).__name__}
+            self._record_limit()
+            await self._save()
+            _LOGGER.warning("eLicznik ograniczył liczbę logowań podczas importu historii")
         except (ClientError, PortalError, TimeoutError, ValueError) as err:
             self.import_status = {"error": type(err).__name__}
             _LOGGER.warning("Nie udało się uzupełnić historii (%s)", type(err).__name__)

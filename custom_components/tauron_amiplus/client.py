@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -29,6 +30,33 @@ class SessionExpired(PortalError):
 
 class ReportUnavailable(PortalError):
     """The selected meter is valid but an individual report failed."""
+
+
+class LoginRateLimited(PortalError):
+    """TAURON refused further logins. Retrying soon only extends the block."""
+
+
+class LoginDeferred(PortalError):
+    """The integration's own login budget postpones the next full login."""
+
+    def __init__(self, message, retry_after):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+LOGIN_LIMIT_MARKERS = (
+    "maksymalną liczbę logowań",
+    "maksymalna liczba logowań",
+    "zbyt wiele prób logowania",
+    "too many login",
+)
+# A session that expires within this time after a full login is not renewed.
+RENEW_AFTER_LOGIN = 600
+
+
+def login_limited(body):
+    text = " ".join(body.casefold().split())
+    return any(marker in text for marker in LOGIN_LIMIT_MARKERS)
 
 
 class PortalPage(HTMLParser):
@@ -92,6 +120,9 @@ class Portal:
         self.can_renew = False
         self.select_retry = False
         self.request_stage = None
+        # Called before every full login. It may raise LoginDeferred.
+        self.login_guard = None
+        self.last_login = None
 
     async def close(self):
         self.session.detach()
@@ -124,11 +155,13 @@ class Portal:
         async with self.session.request(method, url, **kwargs) as response:
             if response.status == 401:
                 raise SessionExpired("Sesja eLicznika wygasła")
+            if response.status == 429:
+                raise LoginRateLimited("HTTP 429")
             if response.status >= 400:
                 raise PortalError(f"HTTP {response.status}")
             body = await response.text()
-            if "Przekroczono maksymalną liczbę logowań" in body:
-                raise PortalError("Portal ograniczył liczbę logowań")
+            if login_limited(body):
+                raise LoginRateLimited("Portal ograniczył liczbę logowań")
             return (
                 body,
                 str(response.url),
@@ -145,6 +178,9 @@ class Portal:
             except SessionExpired:
                 pass
             self.session.cookie_jar.clear()
+        if self.login_guard is not None:
+            self.login_guard()
+        self.last_login = time.monotonic()
         html, final, _, _ = await self.request(
             "GET", CONST_URL_LOGIN, params={"service": CONST_URL_SERVICE}
         )
@@ -205,7 +241,12 @@ class Portal:
             self.select_retry = False
 
     async def _renew(self):
-        if not self.can_renew:
+        if not self.can_renew or (
+            self.last_login is not None
+            and time.monotonic() - self.last_login < RENEW_AFTER_LOGIN
+        ):
+            # A second login right after the first one would not help and
+            # counts towards TAURON's login limit.
             raise SessionExpired("Nie udało się odnowić sesji eLicznika")
         self.can_renew = False
         self.session.cookie_jar.clear()
@@ -249,9 +290,9 @@ class Portal:
             body, final, _, _ = await self.request("POST", url, data=payload)
         except SessionExpired:
             raise
+        except (LoginRateLimited, LoginDeferred):
+            raise
         except PortalError as err:
-            if str(err) in {"HTTP 429", "Portal ograniczył liczbę logowań"}:
-                raise
             raise ReportUnavailable(str(err)) from None
         if urlsplit(final).hostname == urlsplit(CONST_URL_LOGIN).hostname or (
             body.lstrip().startswith("<") and PortalPage(body).action

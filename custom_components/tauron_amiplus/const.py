@@ -52,7 +52,15 @@ TYPE_GENERATION_YEARLY = f"{CONST_GENERATION}_{CONST_YEARLY}"
 TYPE_GENERATION_LAST_12_MONTHS = f"{CONST_GENERATION}_{CONST_LAST_12_MONTHS}"
 TYPE_GENERATION_CONFIGURABLE = f"{CONST_GENERATION}_{CONST_CONFIGURABLE}"
 
-DEFAULT_UPDATE_INTERVAL = timedelta(hours=4)
+# TAURON publishes hourly profiles about once a day. Every refresh after the
+# portal session expired is a full login, and the portal blocks accounts that
+# log in too often. Six hours gives four regular logins a day.
+DEFAULT_UPDATE_INTERVAL = timedelta(hours=6)
+# Login budget shared by refreshes, restarts and reloads (persisted).
+MAX_LOGINS_PER_DAY = 8
+MIN_LOGIN_GAP = timedelta(minutes=15)
+# Waits after TAURON reported the login limit: 6 h, 12 h, then 24 h.
+LOGIN_LIMIT_DELAYS = (timedelta(hours=6), timedelta(hours=12), timedelta(hours=24))
 SENSOR_TYPES = {
     TYPE_CONSUMPTION_READING: SensorStateClass.TOTAL_INCREASING,
     TYPE_CONSUMPTION_DAILY: SensorStateClass.TOTAL,

@@ -15,6 +15,8 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from custom_components.tauron_amiplus import balances
 from custom_components.tauron_amiplus import statistics as stats
 from custom_components.tauron_amiplus.client import (
+    LoginDeferred,
+    LoginRateLimited,
     Portal,
     PortalError,
     PortalPage,
@@ -63,6 +65,86 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(values["generation_monthly"].value, 9)
         self.assertEqual(values["balanced_monthly"].value, 0)
         self.assertIn(("year", date(2026, 1, 1), "generation"), reports.errors)
+
+    async def test_calendar_totals_share_cutoff_on_last_day_of_month(self):
+        from calendar import monthrange
+
+        today = date(2026, 5, 1)
+        end = today - DAY
+
+        async def profile(kind, start, last, direction):
+            draw = direction == "consumption"
+            if kind == "year":
+                # April is stale in the annual chart and may also differ from the headline.
+                rows = [
+                    {"Period": f"2026-{m:02}", "Sum": 100 if draw else 25}
+                    for m in range(1, 5)
+                ]
+                return {"allData": rows, "sum": 401 if draw else 100}
+            if kind == "month":
+                if start.month == 5:
+                    return {}
+                rows = [
+                    {"Period": str(start.replace(day=n)), "Sum": 3 if draw else 1}
+                    for n in range(1, monthrange(start.year, start.month)[1] + 1)
+                ]
+                return {"allData": rows, "sum": 90 if draw else 30}
+            return {
+                "allData": [
+                    {"Hour": h, "EC": (3 if draw else 1) / 24} for h in range(1, 25)
+                ]
+            }
+
+        reports = Reports(
+            SimpleNamespace(
+                profile=profile, readings=AsyncMock(return_value=[]), tariff=None
+            )
+        )
+        v = await snapshot(reports, today, ("consumption", "generation"), False, None)
+        self.assertEqual(v["consumption_yearly"].value, 390)
+        self.assertEqual(v["generation_yearly"].value, 105)
+        self.assertEqual(v["balanced_yearly"].value, 285)
+        for k in ("consumption_yearly", "generation_yearly", "balanced_yearly"):
+            self.assertEqual(v[k].attrs["data_range"], f"2026-01-01 - {end}")
+        self.assertNotIn("balanced_monthly", v)
+
+    async def test_archive_corrects_old_day_and_keeps_portal_readings(self):
+        month = D.replace(day=1)
+        days = [month + i * DAY for i in range(4)]
+
+        def values(draw, feed):
+            return {"sum_consumption": draw, "sum_generation": -feed}
+
+        def daily(n):
+            return {"allData": [{"Period": str(d), "Sum": n} for d in days]}
+
+        async def hours(day, direction):
+            self.assertEqual(day, days[0])
+            n = 1 if direction == "consumption" else 0
+            return {midnight(day) + h * HOUR: (n, "") for h in range(24)}, {}
+
+        reports = SimpleNamespace(
+            cache={
+                ("month", month, "consumption"): daily(24),
+                ("month", month, "generation"): daily(0),
+            },
+            balance_ranges={},
+            tail_balance=None,
+            hours=AsyncMock(side_effect=hours),
+        )
+        state = {"balances": {str(days[0]): values(20, 0), str(days[1]): values(25, 1)}}
+        recorder = SimpleNamespace(
+            async_add_executor_job=AsyncMock(
+                return_value={str(d): values(24, 0) for d in days}
+            )
+        )
+        with patch.object(balances, "get_instance", return_value=recorder):
+            await balances.fill_archive(None, "example", reports, state, D, month)
+            await balances.fill_archive(None, "example", reports, state, D, month)
+        self.assertEqual(state["balances"][str(days[0])]["sum_consumption"], 24)
+        self.assertEqual(state["balances"][str(days[1])], values(25, 1))
+        self.assertEqual(reports.hours.await_count, 2)
+        recorder.async_add_executor_job.assert_awaited_once()
 
     async def test_empty_new_year(self):
         async def profile(kind, start, end, dr):
@@ -132,6 +214,44 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         }
         attrs = balances.enrich(data, r, archive)[key].attrs
         self.assertEqual((attrs["sum_consumption"], attrs["sum_generation"]), (7, -4))
+
+    def test_corrected_archive_clears_stale_hourly_attributes(self):
+        key = "balanced_monthly"
+        reports = SimpleNamespace(
+            tail_balance=(
+                D,
+                Value(
+                    0,
+                    {
+                        "sum_consumption": 2,
+                        "sum_generation": -2,
+                        "peak_consumption": 1,
+                        "peak_generation": -1,
+                    },
+                ),
+            ),
+            balance_ranges={key: D - DAY},
+        )
+        entry = {key: Value(3, {"data_range": "example"})}
+        state = {
+            "balances": {
+                str(D - DAY): {
+                    "sum_consumption": 4,
+                    "sum_generation": -1,
+                    "peak_consumption": 4,
+                    "peak_generation": -1,
+                }
+            }
+        }
+        original = balances.enrich(entry, reports, state)
+        self.assertEqual(original[key].attrs["sum_consumption"], 6)
+        self.assertNotIn("peak_consumption", original[key].attrs)
+        state["balances"][str(D - DAY)]["sum_consumption"] = 5
+        corrected = balances.enrich(original, reports, state)
+        self.assertEqual(
+            corrected[key].attrs,
+            {"data_range": "example", "hourly_breakdown_complete": False},
+        )
 
     async def test_one_annual_outage_recovers_all_four_sensors(self):
         attempts = 0
@@ -304,6 +424,91 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await p.data(CONST_URL_ENERGY, {}), [1])
         self.assertEqual(p.meters.await_count, 2)
         p.session.cookie_jar.clear.assert_called_once()
+
+    async def test_login_limit_page_is_detected(self):
+        p = self.portal()
+        page = "<p>Przekroczono  maksymalną liczbę logowań. Spróbuj później.</p>"
+        p.request = AsyncMock(return_value=(page, CONST_URL_LOGIN, None, 200))
+        p._request_once = Portal._request_once.__get__(p)
+
+        class Response:
+            status = 200
+            url = CONST_URL_LOGIN
+            headers = {}
+
+            async def text(self):
+                return page
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        p.session = SimpleNamespace(
+            request=Mock(return_value=Response()), cookie_jar=p.session.cookie_jar
+        )
+        with self.assertRaises(LoginRateLimited):
+            await p._request_once("GET", CONST_URL_SERVICE)
+        p.confirmed = True
+        p.request = AsyncMock(side_effect=LoginRateLimited("limit"))
+        with self.assertRaises(LoginRateLimited):
+            await p.data(CONST_URL_ENERGY, {})
+
+    async def test_guard_runs_before_login_and_blocks_quick_renewal(self):
+        p = self.portal()
+        p.login_guard = Mock(side_effect=LoginDeferred("wait", 60))
+        p.request = AsyncMock()
+        with self.assertRaises(LoginDeferred):
+            await p.meters()
+        p.request.assert_not_awaited()
+        # A session that expires right after a login is not renewed by logging in again.
+        p.login_guard = Mock()
+        p.meters = AsyncMock(return_value={"one": {"meter_type": "X"}})
+        p.last_login = __import__("time").monotonic()
+        form = ('<form id="kc-form-login" action="/login">', CONST_URL_LOGIN, None, 200)
+        p.request = AsyncMock(return_value=form)
+        with self.assertRaises(PortalError):
+            await p.select("one")
+        p.meters.assert_awaited_once()
+
+
+class LoginBudgetTests(unittest.IsolatedAsyncioTestCase):
+    def coordinator(self, progress):
+        from custom_components.tauron_amiplus.coordinator import Coordinator
+
+        c = Coordinator.__new__(Coordinator)
+        c.progress = progress
+        return c
+
+    def test_budget_and_gap_survive_restarts(self):
+        from datetime import datetime, timedelta
+
+        from custom_components.tauron_amiplus.model import WARSAW
+
+        now = datetime.now(WARSAW)
+        stamp = lambda m: (now - timedelta(minutes=m)).isoformat(timespec="seconds")
+        c = self.coordinator({"login": {"attempts": [stamp(5)]}})
+        with self.assertRaises(LoginDeferred) as ctx:
+            c._login_guard()
+        self.assertTrue(500 <= ctx.exception.retry_after <= 601)
+        c = self.coordinator({"login": {"attempts": [stamp(m) for m in range(1500, 0, -100)]}})
+        with self.assertRaises(LoginDeferred):
+            c._login_guard()
+        c = self.coordinator({"login": {"attempts": [stamp(2000), stamp(60)]}})
+        c._login_guard()
+        self.assertEqual(len(c.progress["login"]["attempts"]), 2)
+
+    def test_limit_backoff_grows_and_persists(self):
+        from datetime import datetime
+
+        from custom_components.tauron_amiplus.model import WARSAW
+
+        c = self.coordinator({})
+        self.assertEqual(
+            [c._record_limit() for _ in range(4)], [21600, 43200, 86400, 86400]
+        )
+        self.assertGreater(c._blocked_for(datetime.now(WARSAW)), 86000)
 
 
 class StatisticsTests(unittest.IsolatedAsyncioTestCase):
