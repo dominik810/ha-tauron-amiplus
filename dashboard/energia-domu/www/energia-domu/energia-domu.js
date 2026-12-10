@@ -128,7 +128,7 @@ function buildViews(ids) {
     "{% if not has_value(" + bank + ") or parts is none %}Oczekiwanie na rozliczenie magazynu." +
     "{% elif parts | length == 0 %}Magazyn nie ma obecnie dostępnych kWh." +
     "{% else %}| Miesiąc oddania | Pozostało | Ważne do |\n|:---|---:|---:|" +
-    "{% for p in parts %}\n| {{ p.month }} | {{ ('%.2f' | format(p.kwh)) | replace('.', ',') }} kWh | " +
+    "{% for p in parts %}\n| {{ p.month }} | {{ ('%.3f' | format(p.kwh)) | replace('.', ',') }} kWh | " +
     "{{ as_datetime(p.expires).strftime('%d.%m.%Y') }} |{% endfor %}{% endif %}", [id("credit_balance")]);
   function attributeRows(entity, fields) {
     return fields.map(([attribute, name]) => ({type:"attribute", entity, attribute, name, suffix:" zł"}));

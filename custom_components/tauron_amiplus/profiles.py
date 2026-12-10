@@ -28,6 +28,7 @@ class Reports:
     def __init__(self, portal):
         self.portal = portal
         self.cache = {}
+        self.period_cache = {}
         self.deadline = None
         self.errors = set()
         self.error_reasons = {}
@@ -74,21 +75,32 @@ class Reports:
     async def period(self, start, end, direction):
         if start > end:
             return None
+        key = (start, end, direction)
+        if key in self.period_cache:
+            return self.period_cache[key]
         totals = defaultdict(float)
         grand_total = 0
-        for kind, first, last in range_parts(start, end):
+        # Even on the last day of the month, take its days from the month
+        # report. The annual chart's last bucket may refresh at a different time.
+        month = end.replace(day=1)
+        parts = [*range_parts(start, month - DAY), ("month", max(start, month), end)]
+        for kind, first, last in parts:
             profile = await self.profile(kind, first, direction)
             part = slice_profile(profile, kind, first, last)
             if part is None:
+                self.period_cache[key] = None
                 return None
             grand_total += part.value
             for zone, val in part.attrs.items():
                 totals[zone] += val
-        return Value(
+        value = Value(
             round(grand_total, 3),
             {z: round(v, 3) for z, v in totals.items()}
             | {"data_range": f"{start} - {end}"},
         )
+
+        self.period_cache[key] = value
+        return value
 
     async def candidates(self, today, direction):
         """Use reported dates rather than querying seven empty day charts."""
@@ -117,7 +129,7 @@ class Reports:
 async def snapshot(reports, today, directions, rolling, configurable):
     values = {}
     dates = {}
-    periods = {}
+    periods = {"monthly": today.replace(day=1), "yearly": today.replace(month=1, day=1)}
     if rolling:
         periods["last_12_months"] = anniversary(today)
     if configurable:
@@ -161,7 +173,9 @@ async def snapshot(reports, today, directions, rolling, configurable):
             break
         end = max(dates[direction])
         for name, first in periods.items():
-            values[f"{direction}_{name}"] = await reports.period(first, end, direction)
+            measured = await reports.period(first, end, direction)
+            if measured is not None:
+                values[f"{direction}_{name}"] = measured
     if "generation" in dates:
         common_days = sorted(
             set(dates["consumption"]) & set(dates["generation"]), reverse=True
@@ -182,18 +196,17 @@ async def snapshot(reports, today, directions, rolling, configurable):
             )
             if reports.tail_balance is None:
                 reports.tail_balance = day, balance
-                starts = {
-                    "monthly": today.replace(day=1),
-                    "yearly": today.replace(month=1, day=1),
-                    **periods,
-                }
-                for suffix, start in starts.items():
+                full_day = len(matched) == balance.attrs["expected_hours"]
+                for suffix, start in periods.items():
                     if start > day:
                         continue
-                    net = balance.value
-                    if start < day:
-                        a = await reports.period(start, day - DAY, "consumption")
-                        b = await reports.period(start, day - DAY, "generation")
+                    # Closed days use the same calendar buckets as the individual
+                    # sensors. For a partial day only compare shared hourly readings.
+                    last = day if full_day else day - DAY
+                    net = 0 if full_day else balance.value
+                    if start <= last:
+                        a = await reports.period(start, last, "consumption")
+                        b = await reports.period(start, last, "generation")
                         if a is None or b is None:
                             continue
                         net += a.value - b.value

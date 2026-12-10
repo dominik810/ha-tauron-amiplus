@@ -7,7 +7,16 @@ from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
 
 from .const import STATISTICS_DOMAIN
-from .model import DAY, HOUR, WARSAW, Value, aligned_balance, midnight, number
+from .model import (
+    DAY,
+    HOUR,
+    WARSAW,
+    Value,
+    aligned_balance,
+    midnight,
+    number,
+    slice_profile,
+)
 
 
 def recorder_days(hass, meter, start, end):
@@ -71,21 +80,48 @@ async def fill_archive(
         if key not in archive and deferred.get(key, "") <= today.isoformat():
             missing.append(day)
         day -= DAY
-    if not missing:
-        return
-    high = missing[0] + DAY
-    records = await get_instance(hass).async_add_executor_job(
-        recorder_days, hass, meter, max(start, high - 31 * DAY), high
-    )
-    archive.update(records)
-    for day in [d for d in missing if d.isoformat() not in archive][:2]:
+    if missing:
+        high = missing[0] + DAY
+        records = await get_instance(hass).async_add_executor_job(
+            recorder_days, hass, meter, max(start, high - 31 * DAY), high
+        )
+        for key, record in records.items():
+            archive.setdefault(key, record)
+
+    # Recheck existing billing days when newly published calendar totals differ
+    # from the saved hourly net. Reuse only month profiles already in this refresh.
+    corrections = []
+    if billing_start is not None:
+        for (kind, month, direction), profile in reports.cache.items():
+            if kind != "month" or direction != "consumption":
+                continue
+            feed_profile = reports.cache.get(("month", month, "generation"))
+            day = max(month, billing_start)
+            while day < today and day.month == month.month:
+                key = day.isoformat()
+                row = archive.get(key)
+                if row is not None and deferred.get(key, "") <= today.isoformat():
+                    a = slice_profile(profile, "month", day, day)
+                    b = slice_profile(feed_profile, "month", day, day)
+                    if a is not None and b is not None:
+                        calendar_net = round(a.value - b.value, 3)
+                        hourly_net = row["sum_consumption"] + row["sum_generation"]
+                        if abs(hourly_net - calendar_net) > 0.0015:
+                            corrections.append((day, calendar_net))
+                day += DAY
+    pending = [(d, None) for d in missing if d.isoformat() not in archive]
+    for day, calendar_net in (corrections + pending)[:2]:
         a, names = await reports.hours(day, "consumption")
         b, _ = await reports.hours(day, "generation")
         expected = (midnight(day + DAY) - midnight(day)) / HOUR
         key = day.isoformat()
         if len(a) == expected and (balance := aligned_balance(a, b, names)):
             archive[key] = balance.attrs
-            deferred.pop(key, None)
+            if calendar_net is not None and abs(balance.value - calendar_net) > 0.0015:
+                # Both original reports were checked. Keep the measured hours for billing.
+                deferred[key] = (today + 7 * DAY).isoformat()
+            else:
+                deferred.pop(key, None)
         else:
             retry_days = 1 if billing_start and day >= today - 3 * DAY else 7
             deferred[key] = (today + retry_days * DAY).isoformat()
@@ -100,7 +136,13 @@ def enrich(values, reports, state):
     archive = state.get("balances", {})
     for key, start in reports.balance_ranges.items():
         current = result[key]
-        attrs = dict(current.attrs)
+        # The background refresh may receive a value enriched before the archive
+        # was corrected. Only retain breakdowns that reconcile on this pass.
+        attrs = {
+            k: v
+            for k, v in current.attrs.items()
+            if not k.endswith(("_consumption", "_generation"))
+        }
         draw, feed = tail.attrs["sum_consumption"], tail.attrs["sum_generation"]
 
         def zone_values(attrs):
@@ -111,27 +153,24 @@ def enrich(values, reports, state):
                 and k.endswith(("_consumption", "_generation"))
             }
 
+        def zones_complete(parts, entry):
+            return all(
+                abs(
+                    sum(v for k, v in parts.items() if k.endswith("_" + direction))
+                    - entry["sum_" + direction]
+                )
+                < 0.001
+                for direction in ("consumption", "generation")
+            )
+
         zones = defaultdict(float, zone_values(tail.attrs))
-        classified = abs(sum(zones.values()) - tail.value) < 0.001
+        classified = zones_complete(zones, tail.attrs)
         day = end - DAY
         while day >= start and (entry := archive.get(day.isoformat())) is not None:
             draw += entry["sum_consumption"]
             feed += entry["sum_generation"]
             parts = zone_values(entry)
-            classified &= (
-                abs(
-                    sum(v for k, v in parts.items() if k.endswith("_consumption"))
-                    - entry["sum_consumption"]
-                )
-                < 0.001
-            )
-            classified &= (
-                abs(
-                    sum(v for k, v in parts.items() if k.endswith("_generation"))
-                    - entry["sum_generation"]
-                )
-                < 0.001
-            )
+            classified &= zones_complete(parts, entry)
             for k, v in parts.items():
                 zones[k] += v
             day -= DAY
