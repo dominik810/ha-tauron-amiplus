@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import hashlib
+import json
 from datetime import date, datetime, timedelta
 
 from aiohttp import ClientError, ClientOSError, ClientSSLError
@@ -10,7 +12,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .balances import enrich, fill_archive
-from .billing import ENABLED, START, billing_values
+from .billing import DATE_KEY, ENABLED, START, billing_values
 from .client import LoginDeferred, LoginRateLimited, Portal, PortalError
 from .const import (
     CONF_METER_ID,
@@ -24,11 +26,8 @@ from .const import (
     CONF_STORE_STATISTICS,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
-    LOGIN_LIMIT_DELAYS,
-    MAX_LOGINS_PER_DAY,
-    MIN_LOGIN_GAP,
 )
-from .model import WARSAW, anniversary
+from .model import WARSAW, Value, anniversary
 from .profiles import Reports, snapshot
 from .statistics import import_hours
 
@@ -63,8 +62,12 @@ class Coordinator(DataUpdateCoordinator):
             always_update=False,
         )
         self.entry = entry
-        self.portal = Portal(hass, entry.data["username"], entry.data["password"])
-        self.portal.login_guard = self._login_guard
+        self.portal = Portal(
+            hass,
+            entry.data["username"],
+            entry.data["password"],
+            entry.data[CONF_METER_ID],
+        )
         self.lock = asyncio.Lock()
         self.store = Store(hass, 1, f"{DOMAIN}.progress.{entry.entry_id}")
         self.progress = None
@@ -80,53 +83,99 @@ class Coordinator(DataUpdateCoordinator):
         self.last_attempt_at = None
         self.last_success_at = None
         self.last_failure = None
+        self.using_cache = False
+        self.expiry = None
+        self.scope = hashlib.sha256(
+            json.dumps(
+                [
+                    entry.data[CONF_METER_ID],
+                    entry.data["username"].strip().casefold(),
+                    dict(entry.options),
+                ],
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest()
 
-    def _login_state(self):
-        return self.progress.setdefault("login", {})
+    def _expire(self):
+        self.expiry = None
+        if self.using_cache:
+            self.data = {}
+            self.using_cache = False
+            self.async_update_listeners()
 
-    def _login_guard(self):
-        """Spend the persisted login budget, also across restarts and reloads."""
-        now = datetime.now(WARSAW)
-        state = self._login_state()
-        logins = [
-            t
-            for t in state.get("attempts", [])
-            if now - datetime.fromisoformat(t) < timedelta(days=1)
-        ]
-        wait = timedelta(0)
-        if logins:
-            wait = datetime.fromisoformat(logins[-1]) + MIN_LOGIN_GAP - now
-        if len(logins) >= MAX_LOGINS_PER_DAY:
-            wait = max(
-                wait,
-                datetime.fromisoformat(logins[-MAX_LOGINS_PER_DAY])
-                + timedelta(days=1)
-                - now,
-            )
-        if wait > timedelta(0):
-            state["attempts"] = logins
-            raise LoginDeferred(
-                "Wstrzymano logowanie, aby nie przekroczyć limitu eLicznika",
-                int(wait.total_seconds()) + 1,
-            )
-        state["attempts"] = [*logins, now.isoformat(timespec="seconds")]
-
-    def _record_limit(self):
-        """Block every login until TAURON had time to lift the limit."""
-        state = self._login_state()
-        hits = state.get("limit_hits", 0) + 1
-        wait = LOGIN_LIMIT_DELAYS[min(hits, len(LOGIN_LIMIT_DELAYS)) - 1]
-        state["limit_hits"] = hits
-        state["blocked_until"] = (datetime.now(WARSAW) + wait).isoformat(
-            timespec="seconds"
+    def _arm_expiry(self):
+        if self.expiry:
+            self.expiry.cancel()
+            self.expiry = None
+        if not self.last_success_at:
+            return False
+        age = (
+            datetime.now(WARSAW).timestamp()
+            - datetime.fromisoformat(self.last_success_at).timestamp()
         )
-        return int(wait.total_seconds())
+        if not 0 <= age < 36 * 3600:
+            return False
+        self.expiry = self.hass.loop.call_later(36 * 3600 - age, self._expire)
+        return True
 
-    def _blocked_for(self, now):
-        until = self._login_state().get("blocked_until")
-        if until is None:
-            return 0
-        return max(0, int((datetime.fromisoformat(until) - now).total_seconds()))
+    async def restore(self):
+        """Read a local snapshot without contacting the portal or changing its budget."""
+        self.progress = await self.store.async_load() or {}
+        saved = self.progress.get("last_snapshot")
+        if not isinstance(saved, dict) or saved.get("scope") != self.scope:
+            return
+        try:
+            stamp = saved["at"]
+            if datetime.fromisoformat(stamp).tzinfo is None:
+                return
+            data = {}
+            for key, row in saved["values"].items():
+                val, attrs = row
+                if not isinstance(attrs, dict):
+                    return
+                if key in ("profile_date", DATE_KEY):
+                    val = date.fromisoformat(val)
+                elif key == "tariff":
+                    if not isinstance(val, str):
+                        return
+                elif type(val) not in (float, int):
+                    return
+                data[key] = Value(val, attrs)
+            if data:
+                self.last_success_at = stamp
+                if self._arm_expiry():
+                    self.data = data
+                    self.using_cache = True
+                    self.last_update_success = False
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+            OSError,
+        ):
+            _LOGGER.warning("Pominięto wadliwą kopię odczytu Tauron")
+
+    async def _remember(self, data):
+        self.progress["last_snapshot"] = {
+            "scope": self.scope,
+            "at": self.last_success_at,
+            "values": {
+                key: [
+                    v.value.isoformat() if isinstance(v.value, date) else v.value,
+                    v.attrs,
+                ]
+                for key, v in data.items()
+            },
+        }
+        try:
+            await self._save()
+        except Exception as err:
+            _LOGGER.warning(
+                "Nie zapisano kopii odczytu Tauron (%s)", type(err).__name__
+            )
 
     async def _async_update_data(self):
         if self.closed:
@@ -163,12 +212,12 @@ class Coordinator(DataUpdateCoordinator):
                 stage = "load_progress"
                 if self.progress is None:
                     self.progress = await self.store.async_load() or {}
-                if blocked := self._blocked_for(now):
-                    stage = "login_limit_wait"
-                    raise LoginDeferred(
-                        "Portal ograniczył liczbę logowań, czekam przed kolejną próbą",
-                        blocked,
-                    )
+                # A deferred import may already have set a block for this account.
+                stage = "login_limit_wait"
+                account = self.portal.account
+                async with account.lock:
+                    await account.load()
+                    account.check(now.timestamp())
                 stage = "portal_selection"
                 async with asyncio.timeout(60):
                     await self.portal.select(self.entry.data[CONF_METER_ID])
@@ -213,6 +262,18 @@ class Coordinator(DataUpdateCoordinator):
                         billing_values(opts, self.progress.get("balances", {}), today)
                     )
                 reports.deadline = None
+                await account.successful_read()
+                self.last_success_at = datetime.now(WARSAW).isoformat(
+                    timespec="seconds"
+                )
+                self.using_cache = False
+                if self.expiry:
+                    self.expiry.cancel()
+                    self.expiry = None
+                await self._remember(data)
+        except ConfigEntryAuthFailed:
+            self._expire()
+            raise
         except (ClientError, TimeoutError, ValueError, PortalError) as err:
             message = str(err) if isinstance(err, PortalError) else type(err).__name__
             self.failures += 1
@@ -220,17 +281,11 @@ class Coordinator(DataUpdateCoordinator):
             delay = min(1800 * 2 ** min(self.failures - 1, 4), 21600)
             if stage == "portal_selection":
                 stage = self.portal.request_stage or stage
-            if isinstance(err, LoginRateLimited) and self.progress is not None:
-                delay = self._record_limit()
-                message = f"{message}; kolejna próba za {delay // 3600} h"
-                _LOGGER.warning(
-                    "eLicznik ograniczył liczbę logowań. Kolejna próba za %s h",
-                    delay // 3600,
-                )
-            elif isinstance(err, LoginDeferred):
-                # No request was sent. Do not count it as a portal failure.
-                self.failures -= 1
+            if isinstance(err, (LoginRateLimited, LoginDeferred)):
+                if isinstance(err, LoginDeferred):
+                    self.failures -= 1
                 delay = err.retry_after
+                message = f"{message}. Kolejna próba za {(delay + 59) // 60} min."
             elif isinstance(err, (TimeoutError, ClientOSError)) and not isinstance(
                 err, ClientSSLError
             ):
@@ -246,15 +301,9 @@ class Coordinator(DataUpdateCoordinator):
             if isinstance(err, ClientOSError) and isinstance(err.errno, int):
                 self.last_failure["errno"] = err.errno
                 message += f" errno={err.errno}"
-            if self.progress is not None:
-                await self._save()
+            self.using_cache = bool(self.data) and self._arm_expiry()
             raise UpdateFailed(message, retry_after=delay) from None
-        self.last_success_at = datetime.now(WARSAW).isoformat(timespec="seconds")
         self.failures = 0
-        login = self._login_state()
-        login.pop("blocked_until", None)
-        login.pop("limit_hits", None)
-        await self._save()
         if any(kind == "year" for kind, _, _ in reports.errors):
             # Each early retry may need another login. Start at one hour.
             self.partial_failures = min(4, self.partial_failures + 1)
@@ -293,7 +342,6 @@ class Coordinator(DataUpdateCoordinator):
         meter = self.entry.data[CONF_METER_ID]
         try:
             async with self.lock:
-                self.portal.can_renew = True
                 if opts.get(CONF_STORE_STATISTICS):
                     self.import_status = await import_hours(
                         self.hass,
@@ -318,12 +366,15 @@ class Coordinator(DataUpdateCoordinator):
                         start,
                         retain_from=archive_boundary(opts, today),
                     )
-                    await self._save()
                     updated = enrich(original, reports, self.progress)
                     if billing:
                         updated.update(
                             billing_values(opts, self.progress["balances"], today)
                         )
+                    if self.data is original and self.last_update_success:
+                        await self._remember(updated)
+                    else:
+                        await self._save()
                     if (
                         self.data is original
                         and original != updated
@@ -335,9 +386,9 @@ class Coordinator(DataUpdateCoordinator):
             self.entry.async_start_reauth_if_available(self.hass)
         except LoginRateLimited as err:
             self.import_status = {"error": type(err).__name__}
-            self._record_limit()
-            await self._save()
-            _LOGGER.warning("eLicznik ograniczył liczbę logowań podczas importu historii")
+            _LOGGER.warning(
+                "eLicznik ograniczył liczbę logowań podczas importu historii"
+            )
         except (ClientError, PortalError, TimeoutError, ValueError) as err:
             self.import_status = {"error": type(err).__name__}
             _LOGGER.warning("Nie udało się uzupełnić historii (%s)", type(err).__name__)
@@ -347,6 +398,8 @@ class Coordinator(DataUpdateCoordinator):
 
     async def close(self):
         self.closed = True
+        if self.expiry:
+            self.expiry.cancel()
         tasks = {
             t
             for t in (*self.active, self.first_task, self.import_task)

@@ -93,7 +93,9 @@ class TauronSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def available(self):
-        return super().available and self.key in self.coordinator.data
+        return (
+            super().available or self.coordinator.using_cache
+        ) and self.key in self.coordinator.data
 
     @property
     def native_value(self):
@@ -103,7 +105,12 @@ class TauronSensor(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         item = self.coordinator.data.get(self.key)
+        info = (
+            {"cached": True, "last_success_at": self.coordinator.last_success_at}
+            if self.coordinator.using_cache
+            else {}
+        )
         if item is None or self.key in EXTRA:
-            return {}
+            return info
         tariff = self.coordinator.data.get("tariff")
-        return item.attrs | ({"tariff": tariff.value} if tariff else {})
+        return item.attrs | info | ({"tariff": tariff.value} if tariff else {})

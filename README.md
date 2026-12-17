@@ -51,25 +51,25 @@ Ilość płatnej energii wpływa na sprzedaż, składnik zmienny sieciowy i opł
 ## Jak działa wersja 3
 
 - **Start HA.** Encje rejestrują się od razu. Pierwsze zapytanie do eLicznika rusza po uruchomieniu Home Assistant. Do uzyskania odpowiedzi encje mogą pokazywać stan „Niedostępny”.
-- **Odświeżanie.** Integracja sprawdza portal co sześć godzin. W ramach jednego cyklu ponownie wykorzystuje pobrane raporty. Po przekroczeniu limitu czasu lub przejściowym błędzie połączenia kolejne próby następują po 2, 5, 15, 30, 60, 120 i maksymalnie 240 minutach. Inne błędy portalu są ponawiane po 30 minutach, potem coraz rzadziej, maksymalnie co 6 godzin. W diagnostyce sprawdzisz czas ostatniego udanego odczytu, etap ostatniego błędu i liczbę kolejnych nieudanych prób. Po odzyskaniu połączenia licznik niepowodzeń wraca do zera.
+- **Odświeżanie.** Integracja sprawdza portal co 12 godzin. W ramach jednego cyklu ponownie wykorzystuje pobrane raporty. Po przekroczeniu limitu czasu lub przejściowym błędzie połączenia kolejne próby następują po 2, 5, 15, 30, 60, 120 i maksymalnie 240 minutach. Inne błędy portalu są ponawiane po 30 minutach, potem coraz rzadziej, maksymalnie co 6 godzin. W diagnostyce sprawdzisz czas ostatniego udanego odczytu, etap ostatniego błędu i liczbę kolejnych nieudanych prób. Po odzyskaniu połączenia licznik niepowodzeń wraca do zera.
 - **Limit logowań.** Szczegóły opisuje sekcja [Blokada „Portal ograniczył liczbę logowań”](#blokada-portal-ograniczył-liczbę-logowań).
 - **Historia.** Import godzinowy uzupełnia do czterech dat na cykl i zapisuje postęp. Brak pomiaru pozostaje luką. Przy trwałej luce integracja może przejść do późniejszych danych.
 - **Bilans.** Gdy TAURON opublikuje pobór wcześniej niż oddanie, integracja porównuje dane ze wspólnego okresu. Przy podsumowaniu dobowym uwzględnia godziny opublikowane dla obu kierunków.
 
 ## Blokada „Portal ograniczył liczbę logowań”
 
-eLicznik blokuje konto po zbyt wielu logowaniach. TAURON nie publikuje progu ani czasu blokady. Zgłoszenia użytkowników wskazują, że blokada mija zwykle w ciągu doby. Oryginalna integracja odczytywała dane co 8,5 godziny. Logowanie następuje przy odświeżeniu po wygaśnięciu sesji portalu, a także po każdym restarcie HA i ponownym wczytaniu integracji. Logowania w przeglądarce na to samo konto prawdopodobnie również wliczają się do limitu.
-
-Od wersji 3.1.3 integracja chroni konto w ten sposób:
+Wersja 3.1.4 ogranicza próby logowania dla wszystkich liczników tego samego konta w jednej instalacji HA. Są to ustawienia ochronne integracji. Rzeczywisty próg TAURONA może być inny.
 
 | Mechanizm | Działanie |
 | --- | --- |
-| Odświeżanie co 6 godzin | Cztery planowe logowania na dobę. TAURON publikuje profile godzinowe raz dziennie, więc częstsze odczyty nie przynoszą nowych danych. |
-| Budżet logowań | Najwyżej 8 pełnych logowań w ciągu 24 godzin i co najmniej 15 minut przerwy między nimi. Licznik jest zapisywany na dysku i obowiązuje także po restarcie HA lub zmianie opcji. |
-| Wykrycie blokady | Po komunikacie o limicie lub odpowiedzi HTTP 429 integracja nie łączy się z portalem przez 6 godzin. Przy kolejnych blokadach czeka 12, a potem 24 godziny. Odliczanie przetrwa restart HA. |
-| Bez ponownego logowania | Gdy sesja wygaśnie w ciągu 10 minut od logowania, integracja nie loguje się drugi raz w tym samym cyklu. |
+| Odświeżanie | Co 12 godzin. Jeśli sesja jest aktywna, integracja używa jej ponownie. |
+| Pełne logowania | Najwyżej 3 próby w ruchomym oknie 24 godzin, co najmniej godzina odstępu. Restart i zmiana opcji zachowują licznik. |
+| Blokada portalu lub HTTP 429 | Przerwa na 12 godzin, po kolejnej blokadzie na 24 godziny. Dłuższy czas wskazany przez serwer ma pierwszeństwo. |
+| Restart lub chwilowy błąd | HA może pokazać ostatni udany odczyt przez maksymalnie 36 godzin od pobrania. Atrybuty `cached` i `last_success_at` wskazują kopię i czas odczytu. |
 
-Jeśli konto jest zablokowane, nie restartuj HA i nie loguj się do eLicznika w przeglądarce. Integracja sama wznowi odczyt po upływie przerwy. Termin kolejnej próby pokazują diagnostyka w polu `login.blocked_until` oraz komunikat błędu w dzienniku. Pole `login.attempts_last_24h` podaje liczbę logowań integracji z ostatniej doby.
+Po aktualizacji pierwsza kopia powstaje po udanym odczycie. Zmiana konta, licznika lub opcji unieważnia poprzednią kopię. Automatyzacje wymagające świeżych danych powinny sprawdzać atrybut `cached` i datę profilu.
+
+Jeśli portal zgłosi blokadę, poczekaj z ręcznym logowaniem. Kolejna próba może wydłużyć blokadę. W diagnostyce `login.attempts_last_24h` podaje liczbę prób integracji, `login.blocked_until` koniec przerwy po blokadzie, a `login.next_login_allowed_at` najwcześniejszy dopuszczalny termin pełnego logowania. Puste pole oznacza brak ograniczenia. Faktyczne odświeżenie może nastąpić później.
 
 ## Migracja z v2.7.3 lub wersji 3.0.0-local
 

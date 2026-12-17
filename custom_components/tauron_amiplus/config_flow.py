@@ -12,6 +12,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.selector import selector
 
 from .client import Portal, PortalError
+from .login import account_for, LoginDeferred, LoginRateLimited
 from .billing import BUCKETS, ENABLED, RATES, RATIO, START, opening_credits
 from .model import WARSAW
 from .const import (
@@ -38,6 +39,7 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         """Initialize TAURON configuration flow."""
         self._username = None
         self._password = None
+        self._setup_jar = None
         self._meters = []
         self._tariff = None
         self._meter_id = None
@@ -71,12 +73,16 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                     )
                     try:
                         meters = await portal.meters()
+                        self._setup_jar = portal.session.cookie_jar
                     finally:
                         await portal.close()
                     if self.source == config_entries.SOURCE_REAUTH:
                         entry = self._get_reauth_entry()
                         if entry.data[CONF_METER_ID] not in meters:
                             return self.async_abort(reason="wrong_account")
+                        portal.account.handoff(
+                            entry.data[CONF_METER_ID], self._setup_jar
+                        )
                         return self.async_update_reload_and_abort(
                             entry,
                             data_updates={
@@ -90,6 +96,12 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                     return await self.async_step_select_meter()
                 except ConfigEntryAuthFailed:
                     errors = {CONF_PASSWORD: "invalid_auth"}
+                except (LoginDeferred, LoginRateLimited) as err:
+                    errors = {"base": "server_no_connection"}
+                    minutes = (err.retry_after + 59) // 60
+                    description_placeholders = {
+                        "error_info": f"{err}. Odczekaj {minutes} min."
+                    }
                 except (PortalError, ClientError, TimeoutError) as err:
                     errors = {"base": "server_no_connection"}
                     description_placeholders = {
@@ -187,7 +199,9 @@ class TauronAmiplusFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_STORE_STATISTICS: user_input.get(CONF_STORE_STATISTICS, True),
                 }
 
-                """Finish config flow"""
+                account_for(self.hass, self._username).handoff(
+                    self._meter_id, self._setup_jar
+                )
                 return self.async_create_entry(
                     title=f"eLicznik {user_input[CONF_METER_NAME]}",
                     data=data,

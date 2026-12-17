@@ -1,6 +1,8 @@
 """Regression tests requiring the same Home Assistant dependencies as the component."""
 
 import unittest
+import asyncio
+from datetime import UTC, datetime, timedelta
 from datetime import date
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -12,7 +14,7 @@ if find_spec("homeassistant") is None:
 from aiohttp import ClientOSError
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
-from custom_components.tauron_amiplus import balances
+from custom_components.tauron_amiplus import balances, login
 from custom_components.tauron_amiplus import statistics as stats
 from custom_components.tauron_amiplus.client import (
     LoginDeferred,
@@ -333,7 +335,11 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             "custom_components.tauron_amiplus.client.async_create_clientsession",
             return_value=SimpleNamespace(cookie_jar=jar),
         ):
-            return Portal(None, "user", "pw")
+            with patch.object(login, "Store"):
+                portal = Portal(SimpleNamespace(data={}), "user", "pw")
+            portal.account.state = {"limit_hits": 0, "blocked_until": 0, "attempts": []}
+            portal.account.store.async_save = AsyncMock()
+            return portal
 
     def test_option_whitespace(self):
         html = """<option value="one" data-data='{"type":"x"}'>My <b>first</b> meter</option>"""
@@ -358,8 +364,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_selection_timeout_retries_once(self):
         p = self.portal()
         p.meters = AsyncMock(return_value={"one": {"meter_type": "X"}})
-        p._request_once = AsyncMock(side_effect=[
-            TimeoutError(), ("<html/>", CONST_URL_SERVICE, None, 200)])
+        p._request_once = AsyncMock(
+            side_effect=[TimeoutError(), ("<html/>", CONST_URL_SERVICE, None, 200)]
+        )
         await p.select("one")
         self.assertTrue(p.confirmed)
         self.assertEqual(p._request_once.await_count, 2)
@@ -376,21 +383,26 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         p.select_retry = True
         p._request_once = AsyncMock(side_effect=TimeoutError)
         with self.assertRaises(TimeoutError):
-            await p.request("POST", CONST_URL_LOGIN, data={"username":"test"})
+            await p.request("POST", CONST_URL_LOGIN, data={"username": "test"})
         self.assertEqual(p.request_stage, "submit_login")
         p._request_once.assert_awaited_once()
 
     async def test_connection_error_during_selection(self):
         portal = self.portal()
         portal.meters = AsyncMock(return_value={"one": {"meter_type": "X"}})
-        portal._request_once = AsyncMock(side_effect=[
-            ClientOSError(104, "connection reset"), ("<html/>", CONST_URL_SERVICE, None, 200)
-        ])
+        portal._request_once = AsyncMock(
+            side_effect=[
+                ClientOSError(104, "connection reset"),
+                ("<html/>", CONST_URL_SERVICE, None, 200),
+            ]
+        )
         await portal.select("one")
         self.assertTrue(portal.confirmed)
         self.assertEqual(portal._request_once.await_count, 2)
         portal.select_retry = True
-        portal._request_once = AsyncMock(side_effect=ClientOSError(104, "connection reset"))
+        portal._request_once = AsyncMock(
+            side_effect=ClientOSError(104, "connection reset")
+        )
         with self.assertRaises(ClientOSError):
             await portal.request("POST", CONST_URL_LOGIN, data={"username": "test"})
         portal._request_once.assert_awaited_once()
@@ -436,7 +448,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             url = CONST_URL_LOGIN
             headers = {}
 
-            async def text(self):
+            async def text(self, **kwargs):
                 return page
 
             async def __aenter__(self):
@@ -457,13 +469,13 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_guard_runs_before_login_and_blocks_quick_renewal(self):
         p = self.portal()
-        p.login_guard = Mock(side_effect=LoginDeferred("wait", 60))
+        p.account.reserve = AsyncMock(side_effect=LoginDeferred("wait", 60))
         p.request = AsyncMock()
         with self.assertRaises(LoginDeferred):
             await p.meters()
         p.request.assert_not_awaited()
         # A session that expires right after a login is not renewed by logging in again.
-        p.login_guard = Mock()
+        p.account.reserve = AsyncMock()
         p.meters = AsyncMock(return_value={"one": {"meter_type": "X"}})
         p.last_login = __import__("time").monotonic()
         form = ('<form id="kc-form-login" action="/login">', CONST_URL_LOGIN, None, 200)
@@ -472,43 +484,125 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await p.select("one")
         p.meters.assert_awaited_once()
 
+    async def test_block_page_overrides_auth_and_http_errors(self):
+        for status in (200, 401, 403, 429):
+            with self.subTest(status=status):
+                p = self.portal()
+                resp = AsyncMock()
+                resp.status = status
+                resp.headers = {"Retry-After": "108000"}
+                resp.text.return_value = (
+                    "Przekroczono <strong>maksymalną&nbsp;liczbę</strong> logowań."
+                )
+                p.session.request = Mock()
+                ctx = p.session.request.return_value
+                ctx.__aenter__ = AsyncMock(return_value=resp)
+                ctx.__aexit__ = AsyncMock(return_value=False)
+                with self.assertRaises(LoginRateLimited) as error:
+                    await p.select("one")
+                self.assertEqual(error.exception.retry_after, 108000)
+                with self.assertRaises(LoginDeferred):
+                    await p.meters()
+                p.session.request.assert_called_once()
+
+    async def test_setup_handoff_does_not_repeat_login(self):
+        hass = SimpleNamespace(data={}, loop=asyncio.get_running_loop())
+        with (
+            patch.object(login, "Store"),
+            patch(
+                "custom_components.tauron_amiplus.client.async_create_clientsession"
+            ) as session,
+        ):
+            p = Portal(hass, "Example", "pw")
+            jar = object()
+            p.account.handoff("one", jar)
+            other = Portal(hass, "example", "pw", "two")
+            self.assertIsNone(session.call_args.kwargs["cookie_jar"])
+            new = Portal(hass, "example", "pw", "one")
+            self.assertIs(p.account, other.account)
+            self.assertIs(p.account, new.account)
+            self.assertIs(session.call_args.kwargs["cookie_jar"], jar)
+            self.assertFalse(p.account.setup_sessions)
+
 
 class LoginBudgetTests(unittest.IsolatedAsyncioTestCase):
-    def coordinator(self, progress):
-        from custom_components.tauron_amiplus.coordinator import Coordinator
+    def setUp(self):
+        self.hass = SimpleNamespace(data={}, config_entries=Mock())
+        self.hass.config_entries.async_entries.return_value = []
+        self.saved = {}
 
-        c = Coordinator.__new__(Coordinator)
-        c.progress = progress
-        return c
+        async def save(state):
+            self.saved.update(state)
 
-    def test_budget_and_gap_survive_restarts(self):
-        from datetime import datetime, timedelta
-
-        from custom_components.tauron_amiplus.model import WARSAW
-
-        now = datetime.now(WARSAW)
-        stamp = lambda m: (now - timedelta(minutes=m)).isoformat(timespec="seconds")
-        c = self.coordinator({"login": {"attempts": [stamp(5)]}})
-        with self.assertRaises(LoginDeferred) as ctx:
-            c._login_guard()
-        self.assertTrue(500 <= ctx.exception.retry_after <= 601)
-        c = self.coordinator({"login": {"attempts": [stamp(m) for m in range(1500, 0, -100)]}})
-        with self.assertRaises(LoginDeferred):
-            c._login_guard()
-        c = self.coordinator({"login": {"attempts": [stamp(2000), stamp(60)]}})
-        c._login_guard()
-        self.assertEqual(len(c.progress["login"]["attempts"]), 2)
-
-    def test_limit_backoff_grows_and_persists(self):
-        from datetime import datetime
-
-        from custom_components.tauron_amiplus.model import WARSAW
-
-        c = self.coordinator({})
-        self.assertEqual(
-            [c._record_limit() for _ in range(4)], [21600, 43200, 86400, 86400]
+        self.store = SimpleNamespace(
+            async_load=AsyncMock(return_value=None),
+            async_save=AsyncMock(side_effect=save),
         )
-        self.assertGreater(c._blocked_for(datetime.now(WARSAW)), 86000)
+        stores = patch.object(login, "Store", return_value=self.store)
+        stores.start()
+        self.addCleanup(stores.stop)
+        self.account = login.account_for(self.hass, "demo")
+
+    async def test_persistent_rate_limit_and_restart(self):
+        send = AsyncMock(side_effect=LoginRateLimited("blocked"))
+        with self.assertRaises(LoginRateLimited) as ctx:
+            await self.account.request(send)
+        self.assertEqual(ctx.exception.retry_after, 43200)
+        self.hass.data.clear()
+        self.store.async_load.return_value = dict(self.saved)
+        new = login.account_for(self.hass, "DEMO")
+        with self.assertRaises(LoginDeferred):
+            await new.request(send)
+        with self.assertRaises(LoginDeferred):
+            await new.reserve()
+        send.assert_awaited_once()
+        new.state["blocked_until"] = 0
+        with self.assertRaises(LoginRateLimited) as ctx:
+            await new.request(AsyncMock(side_effect=LoginRateLimited("blocked")))
+        self.assertEqual(ctx.exception.retry_after, 86400)
+
+    async def test_shared_budget_is_persisted_before_network_and_expires(self):
+        other = login.account_for(self.hass, " DEMO ")
+        result = await asyncio.gather(
+            self.account.reserve(), other.reserve(), return_exceptions=True
+        )
+        self.assertEqual(sum(isinstance(x, LoginDeferred) for x in result), 1)
+        self.assertEqual(len(self.saved["attempts"]), 1)
+        now = datetime.now(UTC).timestamp()
+        self.account.state["attempts"] = [now - n * 3600 for n in (26, 14, 9, 2)]
+        self.assertEqual(self.account.diagnostics()["attempts_last_24h"], 3)
+        with self.assertRaises(LoginDeferred) as exc:
+            await self.account.reserve()
+        self.assertAlmostEqual(exc.exception.retry_after, 36000, delta=2)
+        deadline = self.account.diagnostics()["next_login_allowed_at"]
+        self.assertAlmostEqual(
+            datetime.fromisoformat(deadline).timestamp(), now + 36000, delta=1
+        )
+        self.account.state["attempts"] = [now - 90000]
+        await self.account.reserve()
+        self.assertEqual(len(self.saved["attempts"]), 1)
+
+    async def test_upgrade_extends_legacy_block_even_after_six_hours(self):
+        self.hass.config_entries.async_entries.return_value = [
+            SimpleNamespace(entry_id="old", data={"username": "demo"})
+        ]
+        old_end = datetime.now(UTC) - timedelta(hours=1)
+        self.store.async_load.side_effect = [
+            None,
+            {"login": {"blocked_until": old_end.isoformat(), "limit_hits": 1}},
+        ]
+        with self.assertRaises(LoginDeferred) as exc:
+            await self.account.reserve()
+        self.assertAlmostEqual(exc.exception.retry_after, 5 * 3600, delta=2)
+
+    def test_retry_after_date(self):
+        from email.utils import format_datetime
+
+        future = datetime.now(UTC) + timedelta(days=2)
+        self.assertAlmostEqual(
+            login.retry_seconds(format_datetime(future)), 172800, delta=2
+        )
+        self.assertEqual(login.retry_seconds("n/a"), 0)
 
 
 class StatisticsTests(unittest.IsolatedAsyncioTestCase):

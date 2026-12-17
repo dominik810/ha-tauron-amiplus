@@ -18,10 +18,13 @@ from .const import (
     CONST_URL_SELECT_METER,
     CONST_URL_SERVICE,
 )
-
-
-class PortalError(Exception):
-    """A temporary portal or protocol error. Messages contain no account data."""
+from .login import (
+    LoginDeferred,
+    LoginRateLimited,
+    PortalError,
+    account_for,
+    retry_seconds,
+)
 
 
 class SessionExpired(PortalError):
@@ -32,29 +35,22 @@ class ReportUnavailable(PortalError):
     """The selected meter is valid but an individual report failed."""
 
 
-class LoginRateLimited(PortalError):
-    """TAURON refused further logins. Retrying soon only extends the block."""
-
-
-class LoginDeferred(PortalError):
-    """The integration's own login budget postpones the next full login."""
-
-    def __init__(self, message, retry_after):
-        super().__init__(message)
-        self.retry_after = retry_after
-
-
 LOGIN_LIMIT_MARKERS = (
     "maksymalną liczbę logowań",
     "maksymalna liczba logowań",
     "zbyt wiele prób logowania",
     "too many login",
+    "przekroczenie liczby logowań",
+    "przedłużenie czasu odblokowania",
+    "wydłużenie czasu odblokowania",
 )
 # A session that expires within this time after a full login is not renewed.
 RENEW_AFTER_LOGIN = 600
 
 
 def login_limited(body):
+    if "<" in body or "&" in body:
+        body = " ".join(PortalPage(body).messages)
     text = " ".join(body.casefold().split())
     return any(marker in text for marker in LOGIN_LIMIT_MARKERS)
 
@@ -107,9 +103,11 @@ class PortalPage(HTMLParser):
 
 
 class Portal:
-    def __init__(self, hass, username, password):
+    def __init__(self, hass, username, password, meter=None):
+        self.account = account_for(hass, username)
+        jar = self.account.setup_sessions.pop(meter, None)
         self.session = async_create_clientsession(
-            hass, auto_cleanup=False, timeout=ClientTimeout(total=15)
+            hass, auto_cleanup=False, timeout=ClientTimeout(total=15), cookie_jar=jar
         )
         self.username = username
         self.password = password
@@ -120,8 +118,6 @@ class Portal:
         self.can_renew = False
         self.select_retry = False
         self.request_stage = None
-        # Called before every full login. It may raise LoginDeferred.
-        self.login_guard = None
         self.last_login = None
 
     async def close(self):
@@ -141,27 +137,31 @@ class Portal:
         else:
             self.request_stage = "login_redirect"
         try:
-            return await self._request_once(method, url, **kwargs)
+            return await self.account.request(self._request_once, method, url, **kwargs)
         except ClientSSLError:
             raise
         except (TimeoutError, ClientOSError):
-            if not self.select_retry or (method != "GET" and url != CONST_URL_SELECT_METER):
+            if not self.select_retry or self.request_stage not in (
+                "meter_list",
+                "select_meter",
+            ):
                 raise
             # Only one repeat within the coordinator's existing 60 s selection budget.
             self.select_retry = False
-            return await self._request_once(method, url, **kwargs)
+            return await self.account.request(self._request_once, method, url, **kwargs)
 
     async def _request_once(self, method, url, **kwargs):
         async with self.session.request(method, url, **kwargs) as response:
+            wait = retry_seconds(response.headers.get("Retry-After"))
+            if response.status == 429:
+                raise LoginRateLimited("HTTP 429", wait)
+            body = await response.text(errors="replace")
+            if login_limited(body):
+                raise LoginRateLimited("Portal ograniczył liczbę logowań", wait)
             if response.status == 401:
                 raise SessionExpired("Sesja eLicznika wygasła")
-            if response.status == 429:
-                raise LoginRateLimited("HTTP 429")
             if response.status >= 400:
                 raise PortalError(f"HTTP {response.status}")
-            body = await response.text()
-            if login_limited(body):
-                raise LoginRateLimited("Portal ograniczył liczbę logowań")
             return (
                 body,
                 str(response.url),
@@ -178,8 +178,7 @@ class Portal:
             except SessionExpired:
                 pass
             self.session.cookie_jar.clear()
-        if self.login_guard is not None:
-            self.login_guard()
+        await self.account.reserve()
         self.last_login = time.monotonic()
         html, final, _, _ = await self.request(
             "GET", CONST_URL_LOGIN, params={"service": CONST_URL_SERVICE}

@@ -11,6 +11,7 @@ async def async_setup_entry(hass, entry):
     coordinator = Coordinator(hass, entry)
     entry.runtime_data = coordinator
     try:
+        await coordinator.restore()
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except BaseException:
         await coordinator.close()
