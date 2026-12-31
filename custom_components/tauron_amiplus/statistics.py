@@ -70,7 +70,17 @@ def day_batch(hours, cursor, total, day, today):
 
 
 async def import_hours(
-    hass, reports, meter, name, today, generation, balanced, state, save
+    hass,
+    reports,
+    meter,
+    name,
+    today,
+    generation,
+    balanced,
+    state,
+    save,
+    *,
+    recovering=False,
 ):
     recorder = get_instance(hass)
     maps = state.setdefault("zones", {})
@@ -115,7 +125,8 @@ async def import_hours(
 
     await load_points(series({}, {}, generation, balanced, maps), first)
     visited = set()
-    for _ in range(BATCH_DAYS):
+    # A single larger batch after a long outage. Each day is committed separately.
+    for _ in range(BATCH_DAYS * (2 if recovering else 1)):
         keys = sorted(points)
         pivot = state.get("turn", "")
         order = [k for k in keys if k > pivot] + [k for k in keys if k <= pivot]
@@ -178,4 +189,13 @@ async def import_hours(
                 statuses["skipped_hours"] += gaps
         await recorder.async_block_till_done()
         await save()
+    statuses["recovery_batch"] = recovering
+    statuses["oldest_pending_day"] = min(
+        (
+            cursor.astimezone(WARSAW).date().isoformat()
+            for _, cursor, _, _ in points.values()
+            if cursor < midnight(today)
+        ),
+        default=None,
+    )
     return statuses

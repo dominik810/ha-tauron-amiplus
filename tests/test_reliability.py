@@ -341,6 +341,46 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             portal.account.store.async_save = AsyncMock()
             return portal
 
+    async def test_preflight_halts_before_reserving_or_submitting(self):
+        from custom_components.tauron_amiplus.client import PROBE_URL, ServiceDown
+
+        for code, text, maintenance in [
+            (503, "Prace&nbsp;<b>serwisowe</b>", True),
+            (200, "<h2>PRACE SERWISOWE</h2>", True),
+            (503, "Unavailable", False),
+            (200, "Usługa eLicznik jest tymczasowo niedostępna", True),
+        ]:
+            p = self.portal()
+            resp = AsyncMock(status=code, headers={"Retry-After": "20000"})
+            resp.text.return_value = text
+            p.session.request = Mock()
+            p.session.request.return_value.__aenter__ = AsyncMock(return_value=resp)
+            p.session.request.return_value.__aexit__ = AsyncMock(return_value=False)
+            with self.assertRaises(ServiceDown) as exc:
+                await p.select("one")
+            self.assertEqual(exc.exception.maintenance, maintenance)
+            self.assertEqual(exc.exception.retry_after, 20000)
+            self.assertEqual(p.account.state["attempts"], [])
+            p.session.request.assert_called_once_with(
+                "GET", PROBE_URL, allow_redirects=False
+            )
+
+    async def test_recovery_after_outage(self):
+        p = self.portal()
+        p.request = AsyncMock(
+            side_effect=[
+                ("", CONST_URL_SERVICE, "/login", 302),
+                (
+                    """<option value="one" data-data='{"type":"x"}'>One</option>""",
+                    CONST_URL_SERVICE,
+                    None,
+                    200,
+                ),
+            ]
+        )
+        self.assertIn("one", await p.meters())
+        self.assertEqual(len(p.account.state["attempts"]), 1)
+
     def test_option_whitespace(self):
         html = """<option value="one" data-data='{"type":"x"}'>My <b>first</b> meter</option>"""
         self.assertEqual(PortalPage(html).meters["one"]["meter_name"], "My first meter")
@@ -354,6 +394,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             p = self.portal()
             p.request = AsyncMock(
                 side_effect=[
+                    ("", CONST_URL_SERVICE, "/login", 302),
                     (form, CONST_URL_LOGIN, None, 200),
                     (form + text, CONST_URL_LOGIN, None, 200),
                 ]
@@ -469,11 +510,13 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_guard_runs_before_login_and_blocks_quick_renewal(self):
         p = self.portal()
-        p.account.reserve = AsyncMock(side_effect=LoginDeferred("wait", 60))
+        p.account.state["attempts"] = [datetime.now(UTC).timestamp()]
+        p.account.reserve = AsyncMock()
         p.request = AsyncMock()
         with self.assertRaises(LoginDeferred):
             await p.meters()
         p.request.assert_not_awaited()
+        p.account.reserve.assert_not_awaited()
         # A session that expires right after a login is not renewed by logging in again.
         p.account.reserve = AsyncMock()
         p.meters = AsyncMock(return_value={"one": {"meter_type": "X"}})

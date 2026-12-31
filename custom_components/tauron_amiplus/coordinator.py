@@ -4,7 +4,7 @@ import asyncio
 import logging
 import hashlib
 import json
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from aiohttp import ClientError, ClientOSError, ClientSSLError
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -13,7 +13,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .balances import enrich, fill_archive
 from .billing import DATE_KEY, ENABLED, START, billing_values
-from .client import LoginDeferred, LoginRateLimited, Portal, PortalError
+from .client import LoginDeferred, LoginRateLimited, Portal, PortalError, ServiceDown
 from .const import (
     CONF_METER_ID,
     CONF_METER_NAME,
@@ -59,7 +59,7 @@ class Coordinator(DataUpdateCoordinator):
             name=DOMAIN,
             config_entry=entry,
             update_interval=DEFAULT_UPDATE_INTERVAL,
-            always_update=False,
+            always_update=True,
         )
         self.entry = entry
         self.portal = Portal(
@@ -84,7 +84,8 @@ class Coordinator(DataUpdateCoordinator):
         self.last_success_at = None
         self.last_failure = None
         self.using_cache = False
-        self.expiry = None
+        self.service_status = "checking"
+        self.retry_at = None
         self.scope = hashlib.sha256(
             json.dumps(
                 [
@@ -97,27 +98,28 @@ class Coordinator(DataUpdateCoordinator):
             ).encode()
         ).hexdigest()
 
-    def _expire(self):
-        self.expiry = None
-        if self.using_cache:
-            self.data = {}
-            self.using_cache = False
+    def _set_status(self, status, delay=None):
+        self.service_status = status
+        self.retry_at = (
+            datetime.fromtimestamp(
+                datetime.now(UTC).timestamp() + delay, WARSAW
+            ).isoformat(timespec="seconds")
+            if delay
+            else None
+        )
+        # HA suppresses listener updates on consecutive failed refreshes.
+        if not self.last_update_success and not self.closed:
             self.async_update_listeners()
 
-    def _arm_expiry(self):
-        if self.expiry:
-            self.expiry.cancel()
-            self.expiry = None
-        if not self.last_success_at:
-            return False
-        age = (
-            datetime.now(WARSAW).timestamp()
-            - datetime.fromisoformat(self.last_success_at).timestamp()
-        )
-        if not 0 <= age < 36 * 3600:
-            return False
-        self.expiry = self.hass.loop.call_later(36 * 3600 - age, self._expire)
-        return True
+    async def _record_outage(self, err):
+        self.progress["outage"] = {
+            "until": datetime.now(UTC).timestamp() + err.retry_after,
+            "maintenance": err.maintenance,
+        }
+        try:
+            await self._save()
+        except Exception as exc:
+            _LOGGER.warning("Nie zapisano przerwy serwisowej (%s)", type(exc).__name__)
 
     async def restore(self):
         """Read a local snapshot without contacting the portal or changing its budget."""
@@ -127,7 +129,8 @@ class Coordinator(DataUpdateCoordinator):
             return
         try:
             stamp = saved["at"]
-            if datetime.fromisoformat(stamp).tzinfo is None:
+            when = datetime.fromisoformat(stamp)
+            if when.tzinfo is None or when.timestamp() > datetime.now(UTC).timestamp():
                 return
             data = {}
             for key, row in saved["values"].items():
@@ -144,10 +147,9 @@ class Coordinator(DataUpdateCoordinator):
                 data[key] = Value(val, attrs)
             if data:
                 self.last_success_at = stamp
-                if self._arm_expiry():
-                    self.data = data
-                    self.using_cache = True
-                    self.last_update_success = False
+                self.data = data
+                self.using_cache = True
+                self.last_update_success = False
         except (
             ValueError,
             KeyError,
@@ -218,6 +220,14 @@ class Coordinator(DataUpdateCoordinator):
                 async with account.lock:
                     await account.load()
                     account.check(now.timestamp())
+                stage = "service_wait"
+                pause = self.progress.get("outage") or {}
+                remaining = pause.get("until", 0) - datetime.now(UTC).timestamp()
+                if remaining > 0:
+                    err = ServiceDown(bool(pause.get("maintenance")))
+                    err.retry_after = int(remaining) + 1
+                    raise err
+                self.progress.pop("outage", None)
                 stage = "portal_selection"
                 async with asyncio.timeout(60):
                     await self.portal.select(self.entry.data[CONF_METER_ID])
@@ -263,16 +273,22 @@ class Coordinator(DataUpdateCoordinator):
                     )
                 reports.deadline = None
                 await account.successful_read()
+                recovering = bool(
+                    self.last_success_at
+                    and now.timestamp()
+                    - datetime.fromisoformat(self.last_success_at).timestamp()
+                    >= 36 * 3600
+                )
                 self.last_success_at = datetime.now(WARSAW).isoformat(
                     timespec="seconds"
                 )
                 self.using_cache = False
-                if self.expiry:
-                    self.expiry.cancel()
-                    self.expiry = None
+                self.service_status = "partial" if self.report_errors else "online"
+                self.retry_at = None
                 await self._remember(data)
         except ConfigEntryAuthFailed:
-            self._expire()
+            self.using_cache = False
+            self._set_status("auth_error")
             raise
         except (ClientError, TimeoutError, ValueError, PortalError) as err:
             message = str(err) if isinstance(err, PortalError) else type(err).__name__
@@ -281,7 +297,20 @@ class Coordinator(DataUpdateCoordinator):
             delay = min(1800 * 2 ** min(self.failures - 1, 4), 21600)
             if stage == "portal_selection":
                 stage = self.portal.request_stage or stage
-            if isinstance(err, (LoginRateLimited, LoginDeferred)):
+            status = "connection_error"
+            if isinstance(err, ServiceDown):
+                delay = err.retry_after
+                status = "maintenance" if err.maintenance else "unavailable_service"
+                if stage != "service_wait":
+                    await self._record_outage(err)
+                message += f" ({stage}). Kolejna próba za {(delay + 59) // 60} min."
+            elif isinstance(err, (LoginRateLimited, LoginDeferred)):
+                status = (
+                    "rate_limited"
+                    if isinstance(err, LoginRateLimited)
+                    or self.portal.account.diagnostics().get("blocked_until")
+                    else "login_deferred"
+                )
                 if isinstance(err, LoginDeferred):
                     self.failures -= 1
                 delay = err.retry_after
@@ -301,7 +330,8 @@ class Coordinator(DataUpdateCoordinator):
             if isinstance(err, ClientOSError) and isinstance(err.errno, int):
                 self.last_failure["errno"] = err.errno
                 message += f" errno={err.errno}"
-            self.using_cache = bool(self.data) and self._arm_expiry()
+            self.using_cache = bool(self.data) and bool(self.last_success_at)
+            self._set_status(status, delay)
             raise UpdateFailed(message, retry_after=delay) from None
         self.failures = 0
         if any(kind == "year" for kind, _, _ in reports.errors):
@@ -321,7 +351,7 @@ class Coordinator(DataUpdateCoordinator):
         ) and (self.import_task is None or self.import_task.done()):
             self.import_task = self.entry.async_create_background_task(
                 self.hass,
-                self._import(reports, today, data),
+                self._import(reports, today, data, recovering),
                 "tauron-hourly-statistics",
             )
         return data
@@ -337,7 +367,7 @@ class Coordinator(DataUpdateCoordinator):
             and str(tariff.value).upper() == "G11"
         )
 
-    async def _import(self, reports, today, original):
+    async def _import(self, reports, today, original, recovering=False):
         opts = self.entry.options
         meter = self.entry.data[CONF_METER_ID]
         try:
@@ -353,6 +383,7 @@ class Coordinator(DataUpdateCoordinator):
                         opts.get(CONF_SHOW_BALANCED),
                         self.progress,
                         self._save,
+                        recovering=recovering,
                     )
                 billing = self._billing_enabled(original)
                 if reports.balance_ranges or billing:
@@ -384,6 +415,13 @@ class Coordinator(DataUpdateCoordinator):
         except ConfigEntryAuthFailed:
             self.import_status = {"error": "invalid_auth"}
             self.entry.async_start_reauth_if_available(self.hass)
+        except ServiceDown as err:
+            self.import_status = {"error": type(err).__name__}
+            await self._record_outage(err)
+            self.service_status = (
+                "maintenance" if err.maintenance else "unavailable_service"
+            )
+            self.async_update_listeners()
         except LoginRateLimited as err:
             self.import_status = {"error": type(err).__name__}
             _LOGGER.warning(
@@ -398,8 +436,6 @@ class Coordinator(DataUpdateCoordinator):
 
     async def close(self):
         self.closed = True
-        if self.expiry:
-            self.expiry.cancel()
         tasks = {
             t
             for t in (*self.active, self.first_task, self.import_task)

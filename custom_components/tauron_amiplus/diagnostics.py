@@ -5,6 +5,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
     coordinator = entry.runtime_data
     return {
         "last_update_success": coordinator.last_update_success,
+        "service_status": coordinator.service_status,
+        "retry_at": coordinator.retry_at,
         "using_cache": coordinator.using_cache,
         "cached_value_keys": sorted(coordinator.data),
         "available_values": sorted(coordinator.data)

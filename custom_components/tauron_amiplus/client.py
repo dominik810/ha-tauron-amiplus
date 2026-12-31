@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from math import ceil
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -25,6 +26,28 @@ from .login import (
     account_for,
     retry_seconds,
 )
+
+
+PROBE_URL = CONST_URL_SERVICE + "/redirect_pwl"
+
+
+class ServiceDown(PortalError):
+    """Stop the cycle before using another login when the service is offline."""
+
+    def __init__(self, maintenance, wait=0):
+        self.maintenance = maintenance
+        self.retry_after = max(3 * 3600, wait)
+        super().__init__("Prace serwisowe eLicznika" if maintenance else "HTTP 503")
+
+
+def maintenance_page(body):
+    if not body or body.lstrip().startswith(("{", "[")):
+        return False
+    text = " ".join(" ".join(PortalPage(body).messages).casefold().split())
+    return (
+        "prace serwisowe" in text
+        or "usługa elicznik jest tymczasowo niedostępna" in text
+    )
 
 
 class SessionExpired(PortalError):
@@ -124,7 +147,9 @@ class Portal:
         self.session.detach()
 
     async def request(self, method, url, **kwargs):
-        if url == CONST_URL_SELECT_METER:
+        if url == PROBE_URL:
+            self.request_stage = "service_check"
+        elif url == CONST_URL_SELECT_METER:
             self.request_stage = "select_meter"
         elif method == "POST" and "username" in kwargs.get("data", {}):
             self.request_stage = "submit_login"
@@ -158,6 +183,22 @@ class Portal:
             body = await response.text(errors="replace")
             if login_limited(body):
                 raise LoginRateLimited("Portal ograniczył liczbę logowań", wait)
+            if response.status == 503 or (
+                not body.lstrip().startswith(("{", "["))
+                and any(
+                    word in body.casefold() for word in ("serwisowe", "niedostępna")
+                )
+            ):
+                maintenance = maintenance_page(body)
+                if (
+                    maintenance
+                    or response.status == 503
+                    and (url not in (CONST_URL_READINGS, self.chart_url) or wait)
+                ):
+                    raise ServiceDown(maintenance, wait)
+            if url == PROBE_URL and response.status in (401, 403, 404, 405):
+                # If the public landing route changes, check the service root instead.
+                return body, str(response.url), None, response.status
             if response.status == 401:
                 raise SessionExpired("Sesja eLicznika wygasła")
             if response.status >= 400:
@@ -169,6 +210,19 @@ class Portal:
                 response.status,
             )
 
+    async def check_service(self):
+        # Do not follow a redirect to SSO. A public GET never consumes the login budget.
+        async with self.account.lock:
+            await self.account.load()
+            now = time.time()
+            self.account.check(now)
+            wait = self.account.login_deadline(self.account.recent(now)) - now
+            if wait > 0:
+                raise LoginDeferred("Wstrzymano logowanie eLicznika", ceil(wait))
+        result = await self.request("GET", PROBE_URL, allow_redirects=False)
+        if result[3] in (401, 403, 404, 405):
+            await self.request("GET", CONST_URL_SERVICE, allow_redirects=False)
+
     async def meters(self):
         if len(self.session.cookie_jar):
             try:
@@ -178,6 +232,7 @@ class Portal:
             except SessionExpired:
                 pass
             self.session.cookie_jar.clear()
+        await self.check_service()
         await self.account.reserve()
         self.last_login = time.monotonic()
         html, final, _, _ = await self.request(
@@ -289,7 +344,7 @@ class Portal:
             body, final, _, _ = await self.request("POST", url, data=payload)
         except SessionExpired:
             raise
-        except (LoginRateLimited, LoginDeferred):
+        except (LoginRateLimited, LoginDeferred, ServiceDown):
             raise
         except PortalError as err:
             raise ReportUnavailable(str(err)) from None

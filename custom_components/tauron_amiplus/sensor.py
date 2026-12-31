@@ -1,5 +1,7 @@
 """Preserve legacy registry identities and Recorder metadata."""
 
+from datetime import datetime
+
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory, UnitOfEnergy
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -22,7 +24,11 @@ from .const import (
     SENSOR_TYPES,
 )
 
+STATUS = "service_status"
+SUCCESS = "last_success_at"
 EXTRA = {
+    STATUS: SensorDeviceClass.ENUM,
+    SUCCESS: SensorDeviceClass.TIMESTAMP,
     "tariff": None,
     "profile_date": SensorDeviceClass.DATE,
     "reported_hours": None,
@@ -74,6 +80,18 @@ class TauronSensor(CoordinatorEntity, SensorEntity):
         )
         if key in EXTRA:
             self._attr_device_class = EXTRA[key]
+            if key == STATUS:
+                self._attr_options = [
+                    "checking",
+                    "online",
+                    "partial",
+                    "maintenance",
+                    "unavailable_service",
+                    "login_deferred",
+                    "rate_limited",
+                    "connection_error",
+                    "auth_error",
+                ]
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
         elif key == DATE_KEY:
             self._attr_device_class = SensorDeviceClass.DATE
@@ -93,20 +111,38 @@ class TauronSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def available(self):
+        if self.key in (STATUS, SUCCESS):
+            return True
         return (
             super().available or self.coordinator.using_cache
         ) and self.key in self.coordinator.data
 
     @property
     def native_value(self):
+        if self.key == STATUS:
+            return self.coordinator.service_status
+        if self.key == SUCCESS:
+            stamp = self.coordinator.last_success_at
+            return datetime.fromisoformat(stamp) if stamp else None
         item = self.coordinator.data.get(self.key)
         return item.value if item else None
 
     @property
     def extra_state_attributes(self):
+        if self.key == STATUS:
+            return {
+                "using_cache": self.coordinator.using_cache,
+                "retry_at": self.coordinator.retry_at,
+            }
+        if self.key == SUCCESS:
+            return {}
         item = self.coordinator.data.get(self.key)
         info = (
-            {"cached": True, "last_success_at": self.coordinator.last_success_at}
+            {
+                "cached": True,
+                "stale": True,
+                "last_success_at": self.coordinator.last_success_at,
+            }
             if self.coordinator.using_cache
             else {}
         )

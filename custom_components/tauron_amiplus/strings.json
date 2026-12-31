@@ -173,6 +173,23 @@
       },
       "credit_depletion_date": {
         "name": "Expected credit depletion date"
+      },
+      "service_status": {
+        "name": "eLicznik service status",
+        "state": {
+          "checking": "Checking",
+          "online": "Online",
+          "partial": "Partial data",
+          "maintenance": "Maintenance",
+          "unavailable_service": "Service unavailable",
+          "login_deferred": "Login deferred",
+          "rate_limited": "Login limit",
+          "connection_error": "Connection error",
+          "auth_error": "Authentication error"
+        }
+      },
+      "last_success_at": {
+        "name": "Last successful update"
       }
     }
   }

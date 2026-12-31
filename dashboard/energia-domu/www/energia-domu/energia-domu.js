@@ -116,6 +116,8 @@ function buildViews(ids) {
     section(entityList("Licznik i odczyt", [
       row(id("consumption_reading"),"Stan licznika poboru","counter"),
       row(id("generation_reading"),"Stan licznika oddania","counter"),
+      row(id("service_status"),"Status usługi eLicznik","cloud-check-outline"),
+      row(id("last_success_at"),"Ostatnie udane pobranie","clock-check-outline"),
       row(id("tariff"),"Taryfa","tag-outline"),
       row(id("profile_date"),"Data profilu dobowego","calendar-check"),
       row(id("reported_hours"),"Opublikowane godziny poboru","clock-outline"),
@@ -155,6 +157,19 @@ function buildViews(ids) {
         ["net_pln","Razem netto"],["vat_pln","VAT"]])),
       title("Warianty prognozy", "Kwota główna korzysta z krótszej średniej"), scenarios),
   ] : [section(markdown("Rozliczenie jest dostępne po włączeniu szacowania faktur w opcjach licznika.", []))];
+  if (id("service_status")) {
+    const status = q("service_status");
+    const stamp = q("last_success_at");
+    for (const list of [overview, periods, settlement]) {
+      const banner = markdown(
+        "**{{ state_translated(" + status + ") }}**" +
+        "{% set d = as_datetime(states(" + stamp + "), none) %}" +
+        "{% if state_attr(" + status + ", 'using_cache') %} · Wyświetlane dane są archiwalne.{% endif %}" +
+        "{% if d %} Ostatnie pobranie {{ as_local(d).strftime('%d.%m.%Y %H:%M') }}.{% endif %}",
+        [id("service_status"), id("last_success_at")].filter(Boolean));
+      list[0].cards.unshift({type:"conditional", conditions:[{condition:"state",entity:id("service_status"),state_not:"online"}], card:banner,grid_options:FULL});
+    }
+  }
   return [view("Przegląd","przeglad","home-lightning-bolt-outline",overview),
     view("Energia","energia","transmission-tower",periods),
     view("Rozliczenie","rozliczenie","receipt-text-outline",settlement)];

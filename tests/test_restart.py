@@ -13,11 +13,10 @@ from custom_components.tauron_amiplus.coordinator import Coordinator
 
 
 class RestartTests(unittest.IsolatedAsyncioTestCase):
-    async def test_restore_scope_and_expiry(self):
+    async def test_restore_scope_and_long_outage(self):
         co = object.__new__(Coordinator)
         co.scope = "current"
         co.hass = Mock()
-        co.expiry = None
         now = datetime.now(UTC)
         record = {
             "scope": "current",
@@ -33,7 +32,6 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
         for change in (
             {"scope": "different"},
             {"at": "bad"},
-            {"at": (now - timedelta(hours=37)).isoformat()},
             {"at": (now + timedelta(hours=1)).isoformat()},
             {"values": {"profile_date": ["unknown", {}]}},
             {},
@@ -47,7 +45,11 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(co.last_update_success)
         self.assertEqual(co.data["credit_depletion_date"].value, date(2026, 1, 3))
         self.assertEqual(co.data["credit_balance"].attrs["complete_days"], 1)
-        co.async_update_listeners = Mock()
-        co._expire()
-        self.assertFalse(co.data)
-        co.async_update_listeners.assert_called_once()
+        co.data = {}
+        co.store.async_load.return_value = record_store = {
+            "last_snapshot": record | {"at": (now - timedelta(days=19)).isoformat()}
+        }
+        await co.restore()
+        self.assertEqual(co.last_success_at, record_store["last_snapshot"]["at"])
+        self.assertTrue(co.using_cache)
+        self.assertEqual(co.data["credit_balance"].value, 2.4)

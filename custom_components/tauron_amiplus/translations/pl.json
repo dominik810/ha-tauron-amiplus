@@ -172,6 +172,23 @@
       },
       "balanced_configurable": {
         "name": "Bilans od wybranej daty"
+      },
+      "service_status": {
+        "name": "Status usługi eLicznik",
+        "state": {
+          "checking": "Sprawdzanie",
+          "online": "Dostępna",
+          "partial": "Dane częściowe",
+          "maintenance": "Prace serwisowe",
+          "unavailable_service": "Usługa niedostępna",
+          "login_deferred": "Logowanie odroczone",
+          "rate_limited": "Limit logowań",
+          "connection_error": "Błąd połączenia",
+          "auth_error": "Błąd uwierzytelnienia"
+        }
+      },
+      "last_success_at": {
+        "name": "Ostatnie udane pobranie danych"
       }
     }
   }

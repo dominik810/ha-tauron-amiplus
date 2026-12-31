@@ -2,6 +2,10 @@
 
 Pulpit dla integracji Tauron AMIplus. Przy jednym liczniku automatycznie znajduje jego encje w lokalnym rejestrze Home Assistant, również po zmianie ich nazw lub identyfikatorów.
 
+## Aktualizacja istniejącego pulpitu
+
+Podmień plik `/config/www/energia-domu/energia-domu.js`. W ustawieniach zasobów zmień adres istniejącego modułu na `/local/energia-domu/energia-domu.js?v=3151` i odśwież przeglądarkę. Nie dodawaj drugiego zasobu. Jeśli portal jest niedostępny, na wszystkich trzech widokach pojawi się informacja o stanie usługi oraz czasie ostatniego pobrania, o ile istnieje kopia.
+
 ## Zrzuty ekranu
 
 Mobilny widok Home Assistant z danymi demonstracyjnymi. Kliknij zrzut, aby go powiększyć.
@@ -12,14 +16,14 @@ Mobilny widok Home Assistant z danymi demonstracyjnymi. Kliknij zrzut, aby go po
 
 ## Wymagania
 
-Użyj integracji Tauron AMIplus 3.1.2 i zarejestruj w HA zasoby dwóch kart z HACS. Mushroom dostarcza kafelki i nagłówki, a ApexCharts rysuje historię salda magazynu. [Mushroom](https://github.com/piitaya/lovelace-mushroom) · [ApexCharts Card](https://github.com/RomRider/apexcharts-card)
+Użyj integracji Tauron AMIplus 3.1.5 i zarejestruj w HA zasoby dwóch kart z HACS. Mushroom dostarcza kafelki i nagłówki, a ApexCharts rysuje historię salda magazynu. [Mushroom](https://github.com/piitaya/lovelace-mushroom) · [ApexCharts Card](https://github.com/RomRider/apexcharts-card)
 
 Widoki energii działają również przy wyłączonym szacowaniu faktur. Aby korzystać z widoku rozliczeń, włącz szacowanie w opcjach integracji dla obsługiwanego licznika G11 w systemie opustów.
 
 ## Instalacja
 
-1. Pobierz i rozpakuj [energia-domu-dashboard.zip](https://github.com/dominik810/ha-tauron-amiplus/releases/download/v3.1.2/energia-domu-dashboard.zip). Skopiuj folder `energia-domu` z katalogu `www` do `/config/www/` na swoim Home Assistant. Docelowa ścieżka pliku to `/config/www/energia-domu/energia-domu.js`. Jeśli po raz pierwszy tworzysz sam folder `/config/www`, uruchom ponownie HA.
-2. W HA otwórz **Ustawienia → Pulpity → ⋮ → Zasoby**. W razie potrzeby włącz **Tryb zaawansowany** w profilu użytkownika. Dodaj zasób typu **Moduł JavaScript** z adresem `/local/energia-domu/energia-domu.js?v=1`. Jeśli zarządzasz zasobami w YAML, dopisz ten sam URL z typem `module` do istniejącej listy `lovelace.resources`.
+1. Pobierz i rozpakuj [energia-domu-dashboard.zip](https://github.com/dominik810/ha-tauron-amiplus/releases/download/v3.1.5/energia-domu-dashboard.zip). Skopiuj folder `energia-domu` z katalogu `www` do `/config/www/` na swoim Home Assistant. Docelowa ścieżka pliku to `/config/www/energia-domu/energia-domu.js`. Jeśli po raz pierwszy tworzysz sam folder `/config/www`, uruchom ponownie HA.
+2. W HA otwórz **Ustawienia → Pulpity → ⋮ → Zasoby**. W razie potrzeby włącz **Tryb zaawansowany** w profilu użytkownika. Dodaj zasób typu **Moduł JavaScript** z adresem `/local/energia-domu/energia-domu.js?v=3151`. Jeśli zarządzasz zasobami w YAML, dopisz ten sam URL z typem `module` do istniejącej listy `lovelace.resources`.
 3. Odśwież stronę przeglądarki. Wybierz **Ustawienia → Pulpity → Dodaj pulpit**. Wybierz **Energia domu**, jeśli pojawia się wśród dostępnych pulpitów społeczności. Włącz pokazywanie w pasku bocznym.
 4. Jeśli kreator nie wyświetla tej pozycji, utwórz **nowy pusty pulpit** o nazwie **Energia domu**. Otwórz w nim **Edytuj pulpit → ⋮ → Edytor konfiguracji źródłowej**, zastąp jego zawartość całym plikiem `dashboard.yaml` z paczki i zapisz. Wybierz tylko nowo utworzony pulpit.
 5. Otwórz **Przegląd**. Dotknięcie wartości na kafelku otwiera szczegóły encji. Przy kilku licznikach pulpit wyświetli dostępne identyfikatory urządzeń. Dodaj wybrany identyfikator jako `device_id` pod `strategy` w konfiguracji pulpitu, na tym samym poziomie wcięcia co `type`.
